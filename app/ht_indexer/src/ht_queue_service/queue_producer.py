@@ -8,10 +8,9 @@ from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_utils import get_queue_message_id
 from pika.adapters.blocking_connection import BlockingChannel
 
-from ht_queue_service.channel_creator import ChannelCreator
-from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_settings import QueueSettings
+from ht_queue_service.queue_connection import QueueConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -44,7 +43,7 @@ class QueueProducer:
     Publish messages to a RabbitMQ queue with automatic queue setup and per-thread channels.
 
     This producer:
-    - Creates a channel via `ChannelCreator` and ensures the target queue/exchange are declared
+    - Creates a channel via `QueueConnection` and ensures the target queue/exchange are declared
       and ready via `QueueManager`.
     - Uses a thread-local channel for each non-main thread to avoid sharing non-thread-safe
       Pika channels across threads.
@@ -54,7 +53,6 @@ class QueueProducer:
     - Never reconnects: a lost connection raises `PublishConnectionError`.
 
     Attributes:
-        channel_creator: Factory that manages the underlying connection and creates channels.
         channel: The primary channel used by the main thread.
         _thread_local: Thread-local storage where per-thread channels are cached.
         queue_manager: Manages queue/exchange declaration and readiness checks.
@@ -66,15 +64,13 @@ class QueueProducer:
           Oversized messages raise `MessageTooLargeError` before any publish attempt.
     """
 
-    def __init__(
-        self, queue_settings: QueueSettings, queue_connection: QueueConnection | None = None
-    ) -> None:
+    def __init__(self, queue_settings: QueueSettings, queue_connection: QueueConnection) -> None:
         """
         Initialize the producer and ensure the queue infrastructure is ready.
 
         :param queue_settings: queue configuration object containing queue_name, exchange_name,
         exchange_type, durable, routing_key, and queue_arguments.
-        :param queue_connection: an open connection to share. A new one is opened if not given.
+        :param queue_connection: An open QueueConnection.
 
         Behaviour:
         - Build a ChannelCreator and opens an initial channel for the main thread.
@@ -87,10 +83,11 @@ class QueueProducer:
         # Define credentials (user/password) as environment variables
         # declaring the credentials needed for connection like host, port, username, password, exchange etc
 
+        self.queue_connection = queue_connection
+
         try:
             # Object to create channels
-            self.channel_creator = ChannelCreator(queue_settings, queue_connection)
-            self.channel: BlockingChannel | None = self._open_channel()
+            self.channel = self._open_channel()
 
             # Thread-local storage for channels (for multi-threading support)
             self._thread_local = threading.local()
@@ -111,10 +108,10 @@ class QueueProducer:
         """Open a channel with publisher confirms turned on.
 
         :raises PublishConnectionError: when the channel cannot be opened or confirms cannot be
-            enabled. `ChannelCreator.get_channel` wraps pika errors in `RuntimeError`.
+            enabled. `QueueConnection` wraps pika errors in `RuntimeError`.
         """
         try:
-            channel = self.channel_creator.get_channel()
+            channel = self.queue_connection.channel()
         except RuntimeError as err:
             raise PublishConnectionError(f"Unable to establish a RabbitMQ channel: {err}") from err
         if channel is None:
