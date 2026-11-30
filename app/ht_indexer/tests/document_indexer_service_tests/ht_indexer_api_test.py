@@ -14,12 +14,12 @@ from ht_utils.ht_env_config import SolrConnectionParameters
 
 @pytest.fixture
 def get_solr_api() -> HTSolrAPI:
-    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-x/"))
+    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-x"))
 
 
 @pytest.fixture
 def get_fake_solr_api() -> HTSolrAPI:
-    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-not_exist/"))
+    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-not_exist"))
 
 
 class TestHTSolrAPI:
@@ -38,28 +38,24 @@ class TestHTSolrAPI:
         mock_get.assert_called_once_with(get_solr_api.url, timeout=get_solr_api.timeout)
         assert solr_api_status.status_code == 200
 
+    # TODO use a mocked HtSolrConnection, test HtSolrConnection <-> requests interface
     @patch("ht_indexer_api.ht_indexer_api.requests.post")
     def test_index_document_add(self, mock_post: MagicMock, get_solr_api: HTSolrAPI) -> None:
-        """Mocks the HTTP call, not index_documents_by_file itself, so the method's own
+        """Mocks the HTTP call, not index_documents_from_file itself, so the method's own
         logic (reading the file, building the request) actually runs."""
         # Arrange
         mock_response = MagicMock()
         mock_response.status_code = 200
         mock_post.return_value = mock_response
 
-        document_path = Path(__file__).parent / "data" / "add"
-        list_documents = ["39015078560292_solr_full_text.xml"]
+        document_path = Path(__file__).parent / "data" / "add" / "39015078560292_solr_full_text.xml"
 
         # Act
-        response = get_solr_api.index_documents_by_file(
-            document_path, list_documents=list_documents, solr_url_json="update/"
-        )
+        response = get_solr_api.index_documents_from_file(document_path, solr_url_json="update/")
 
         # Assert
         mock_post.assert_called_once()
-        assert (
-            mock_post.call_args.kwargs["data"] == (document_path / list_documents[0]).read_bytes()
-        )
+        assert mock_post.call_args.kwargs["data"] == document_path.read_bytes()
         assert response.status_code == 200
 
 
@@ -71,12 +67,11 @@ DOCUMENT_FILE = "39015078560292_solr_full_text.xml"
 # Every way HTSolrAPI sends a request to Solr, with the requests function it uses
 SOLR_CALLS: list[tuple[str, str, Callable[[HTSolrAPI], Any]]] = [
     ("get", "get_solr_status", lambda api: api.get_solr_status()),
-    ("post", "index_document", lambda api: api.index_document({"id": "1"})),
     ("post", "index_documents", lambda api: api.index_documents([{"id": "1"}])),
     (
         "post",
-        "index_documents_by_file",
-        lambda api: api.index_documents_by_file(DOCUMENT_PATH, [DOCUMENT_FILE], "update/"),
+        "index_documents_from_file",
+        lambda api: api.index_documents_from_file(DOCUMENT_PATH / DOCUMENT_FILE, "update/"),
     ),
     ("post", "send_solr_request", lambda api: api.send_solr_request("http://solr/q", {"q": "*"})),
 ]
@@ -193,39 +188,6 @@ def test_index_documents_raises_when_solr_answers_with_an_error(status_code: int
     assert error.value.response.status_code == status_code
 
 
-def test_index_documents_by_file_stops_at_the_first_file_solr_rejects(tmp_path: Path) -> None:
-    """An error on an earlier file is no longer hidden by a later file that succeeds."""
-    for name in ("a.json", "b.json"):
-        (tmp_path / name).write_text("{}")
-
-    with patch("ht_indexer_api.ht_indexer_api.requests.post") as mock_post:
-        mock_post.side_effect = [_solr_response(400), _solr_response(200)]
-
-        with pytest.raises(requests.exceptions.HTTPError):
-            HTSolrAPI(SolrConnectionParameters(url="http://solr/")).index_documents_by_file(
-                tmp_path, ["a.json", "b.json"]
-            )
-
-    assert mock_post.call_count == 1
-
-
-def test_index_documents_by_file_returns_the_last_response_when_every_file_is_accepted(
-    tmp_path: Path,
-) -> None:
-    for name in ("a.json", "b.json"):
-        (tmp_path / name).write_text("{}")
-
-    with patch("ht_indexer_api.ht_indexer_api.requests.post") as mock_post:
-        mock_post.return_value = _solr_response(200)
-
-        response = HTSolrAPI(SolrConnectionParameters(url="http://solr/")).index_documents_by_file(
-            tmp_path, ["a.json", "b.json"]
-        )
-
-    assert response.status_code == 200
-    assert mock_post.call_count == 2
-
-
 def test_get_solr_status_still_returns_error_responses() -> None:
     """The solr_query /ping endpoint reports Solr's status code, so this one must not raise."""
     with patch("ht_indexer_api.ht_indexer_api.requests.get") as mock_get:
@@ -234,11 +196,3 @@ def test_get_solr_status_still_returns_error_responses() -> None:
         response = HTSolrAPI(SolrConnectionParameters(url="http://solr/")).get_solr_status()
 
     assert response.status_code == 503
-
-
-def test_index_documents_by_file_refuses_an_empty_list(tmp_path: Path) -> None:
-    """There would be no response to return."""
-    with pytest.raises(ValueError, match="at least one file"):
-        HTSolrAPI(SolrConnectionParameters(url="http://solr/")).index_documents_by_file(
-            tmp_path, []
-        )

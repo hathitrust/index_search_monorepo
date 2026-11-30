@@ -24,13 +24,6 @@ class DocumentIndexerLocalService:
     def __init__(self, solr_api_full_text: HTSolrAPI):
         self.solr_api_full_text = solr_api_full_text
 
-    def indexing_documents(self, path: str, list_documents: list[str]) -> requests.Response:
-        # Call API
-        response = self.solr_api_full_text.index_documents_by_file(
-            path, list_documents=list_documents
-        )
-        return response
-
     @staticmethod
     def _log_failure(file: str, error: OSError) -> None:
         # The file stays in the folder; it is tried again on the next pass
@@ -77,9 +70,7 @@ class DocumentIndexerLocalService:
                 # that Solr rejects stays in the folder without holding back the others.
                 for file in json_files:
                     try:
-                        response = self.indexing_documents(
-                            document_local_path, list_documents=[file]
-                        )
+                        response = self.solr_api_full_text.index_documents_from_file(file)
                         logger.info(f"Index operation status: {response.status_code}")
                         self.clean_up_folder(document_local_path, [file])
                     except requests.exceptions.HTTPError as error:

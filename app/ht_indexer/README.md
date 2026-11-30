@@ -259,7 +259,7 @@ So a batch of 3 with 1 bad document gives 2 acknowledgements and 1 dead-lettered
 * Only a 5xx answer to a single document, other than 502, 503 and 504, counts towards `max_retries` (Solr answers 500 for
   some bad documents). An outage, including a proxy answering 502/503/504, never uses up a message's retries.
 * The retry count is kept in memory, so it starts again from zero when the service restarts.
-* `HTSolrAPI.index_documents` and `HTSolrAPI.index_documents_by_file` raise `requests.exceptions.HTTPError` when Solr
+* `HTSolrAPI.index_documents` and `HTSolrAPI.index_documents_from_file` raise `requests.exceptions.HTTPError` when Solr
   answers with a 4xx or 5xx (ETT-2015), so a caller never has to check the status code of the response it gets back.
   The status is on `error.response.status_code`, which is what the failure classifier reads. `get_solr_status` is the
   exception: it returns the response whatever the status, because the `/ping` endpoint of `solr_query` reports it.

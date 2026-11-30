@@ -27,7 +27,7 @@ from document_retriever_service.full_text_search_retriever_service import (
 )
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, HTSolrAPI
+from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS
 from ht_queue_service.queue_producer import PublishConnectionError
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
@@ -65,14 +65,14 @@ def _solr_output_one_record_five_items() -> dict[str, Any]:
 
 
 def _items_for(
-    service: FullTextSearchRetrieverQueueService, ids: list[str], by_field: str, sorl: HTSolrAPI
+    service: FullTextSearchRetrieverQueueService, ids: list[str], by_field: str
 ) -> list[CatalogItemMetadata]:
 
     # Build the query to retrieve the total of documents to process
     query = make_solr_term_query(ids, by_field)
 
     # Retrieve the documents from Solr
-    output = json.loads(service.retrieve_documents_from_solr(query, sorl).content.decode("utf-8"))
+    output = json.loads(service.retrieve_documents_from_solr(query).content.decode("utf-8"))
 
     # Generate the metadata for the documents
     return FullTextSearchRetrieverQueueService.generate_chunk_metadata(ids, output, by_field).items
@@ -116,20 +116,6 @@ def solr_conn_params() -> SolrConnectionParameters:
 
 
 @pytest.fixture
-def get_catalog_retriever_service_solr_fake_solr_url() -> HTSolrAPI:
-    return HTSolrAPI(
-        SolrConnectionParameters(
-            url=FAKE_CATALOG_URL, username="solr_user", password="solr_password"
-        )
-    )
-
-
-@pytest.fixture
-def solr_client() -> HTSolrAPI:
-    return HTSolrAPI(solr_conn_params())
-
-
-@pytest.fixture
 def get_document_retriever_service(
     solr_catalog_url: str,
     get_retriever_service_solr_parameters: dict[str, Any],
@@ -161,14 +147,13 @@ class TestFullTextRetrieverService:
     def test_full_text_service_retrieve_documents_from_solr(
         self,
         get_document_retriever_service: FullTextSearchRetrieverQueueService,
-        solr_client: HTSolrAPI,
     ) -> None:
         """Use case: Check if the documents are retrieved from Solr"""
         list_documents = ["nyp.33433082002258", "not_exist_document"]
 
         query = make_solr_term_query(list_documents, by_field="item")
 
-        response = get_document_retriever_service.retrieve_documents_from_solr(query, solr_client)
+        response = get_document_retriever_service.retrieve_documents_from_solr(query)
 
         output = json.loads(response.content.decode("utf-8"))
         assert output.get("response").get("numFound") == 1
@@ -296,18 +281,18 @@ class TestFullTextRetrieverService:
 
         assert args.solr_timeout == 300.5
 
+    # FIXME test will probably go away - we'll provide a solr connection that
+    # already has the timeout, not the reponsibility of
+    # FullTextRetrieverService to provide
     def test_service_gives_the_solr_timeout_to_the_catalog_client(self) -> None:
         solr_params = solr_conn_params()
-        service = FullTextSearchRetrieverQueueService(
-            MagicMock(), solr_params, {}, solr_timeout=300
-        )
         with (
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
             patch.object(retriever_service_module, "HTSolrAPI") as mock_solr_api,
         ):
-            service.full_text_search_retriever_service([], "item")
+            FullTextSearchRetrieverQueueService(MagicMock(), solr_params, {}, solr_timeout=300)
 
-        mock_solr_api.assert_called_once_with(solr_params, read_timeout=300)
+            mock_solr_api.assert_called_once_with(solr_params, read_timeout=300)
 
     @pytest.mark.integration
     def test_full_text_search_retriever_service(
@@ -365,28 +350,24 @@ class TestFullTextRetrieverService:
     def test_retrieve_documents_returns_expected_item_count(
         self,
         get_document_retriever_service: FullTextSearchRetrieverQueueService,
-        solr_client: HTSolrAPI,
         ids: list[str],
         by_field: str,
         expected: int,
     ) -> None:
         """Use case: Check if the number of items retrieved from Solr is as expected"""
-        assert (
-            len(_items_for(get_document_retriever_service, ids, by_field, solr_client)) == expected
-        )
+        assert len(_items_for(get_document_retriever_service, ids, by_field)) == expected
 
     @pytest.mark.integration
     def test_retrieve_documents_empty_result(
         self,
         get_document_retriever_service: FullTextSearchRetrieverQueueService,
-        solr_client: HTSolrAPI,
     ) -> None:
         """Use case: Check of the results list is empty because the input item is not in Solr"""
         list_documents = ["this_id_does_not_exist_in_solr"]
 
         query = make_solr_term_query(list_documents, by_field="item")
 
-        response = get_document_retriever_service.retrieve_documents_from_solr(query, solr_client)
+        response = get_document_retriever_service.retrieve_documents_from_solr(query)
 
         output = json.loads(response.content.decode("utf-8"))
 
@@ -396,7 +377,6 @@ class TestFullTextRetrieverService:
     def test_solr_is_not_working(
         self,
         get_retriever_service_solr_parameters: dict[str, Any],
-        get_catalog_retriever_service_solr_fake_solr_url: HTSolrAPI,
     ) -> None:
         """Use case: retrieve_documents_from_solr raises when Solr is unreachable
 
@@ -417,9 +397,7 @@ class TestFullTextRetrieverService:
         )
 
         with pytest.raises(requests.exceptions.RequestException):
-            broken_solr_service.retrieve_documents_from_solr(
-                query, get_catalog_retriever_service_solr_fake_solr_url
-            )
+            broken_solr_service.retrieve_documents_from_solr(query)
 
     @pytest.mark.parametrize(
         "solr_host",
@@ -439,13 +417,12 @@ class TestFullTextRetrieverService:
         )
         solr_retriever = MagicMock()
         solr_retriever.send_solr_request.return_value.status_code = 200
+        # TODO: or inject this at initialization time?
+        service.solr_retriever = solr_retriever
 
-        service.retrieve_documents_from_solr("id:1", solr_retriever)
+        service.retrieve_documents_from_solr("id:1")
 
-        assert (
-            solr_retriever.send_solr_request.call_args.kwargs["solr_host"]
-            == f"{FAKE_CATALOG_URL}/query"
-        )
+        assert solr_retriever.send_solr_request.call_args.kwargs["endpoint"] == "query"
 
 
 MAIN_HT_ID = "mdp.39015078560292"
@@ -851,9 +828,12 @@ class TestRetrieverSolrTimeout:
     def test_retrieve_documents_from_solr_timeout_is_not_swallowed(self) -> None:
         solr_retriever = MagicMock()
         solr_retriever.send_solr_request.side_effect = requests.exceptions.ReadTimeout("slow")
+        service = self._service()
+        # TODO: or inject this at initialization time?
+        service.solr_retriever = solr_retriever
 
         with pytest.raises(requests.exceptions.Timeout):
-            self._service().retrieve_documents_from_solr("ht_id:mdp.1", solr_retriever)
+            service.retrieve_documents_from_solr("ht_id:mdp.1")
 
     def test_sequential_run_timeout_stops_the_run_after_publishing_earlier_chunks(self) -> None:
         # Chunk 1 is published, chunk 2 times out: the error escapes, so chunk 3 is never tried.
