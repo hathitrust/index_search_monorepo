@@ -442,49 +442,56 @@ class TestProducerStartup:
     """Errors while the producer is built must also be our own type, never pika's or RuntimeError."""
 
     @pytest.mark.parametrize(
-        ("channel_error", "confirm_error", "set_up_error"),
-        [
-            pytest.param(
-                RuntimeError("Failed to create channel"), None, None, id="channel-runtime-error"
-            ),
-            pytest.param(
-                None, pika.exceptions.ChannelWrongStateError("closing"), None, id="confirm-fails"
-            ),
-            pytest.param(
-                None,
-                None,
-                pika.exceptions.ChannelClosedByBroker(406, "PRECONDITION_FAILED"),
-                id="set-up-fails",
-            ),
-            pytest.param(
-                pika.exceptions.AMQPConnectionError("refused"), None, None, id="connection-refused"
-            ),
-        ],
-    )
+          ("channel_error", "confirm_error", "return_callback_error", "set_up_error", "expected_message"),
+          [
+              pytest.param(
+                  RuntimeError("Failed to create channel"), None, None, None,
+                  "Unable to establish a RabbitMQ channel", id="channel-runtime-error",
+              ),
+              pytest.param(
+                  None, pika.exceptions.ChannelWrongStateError("closing"), None, None,
+                  "Unable to enable publisher confirms", id="confirm-fails",
+              ),
+              pytest.param(
+                  None, TimeoutError("confirm_delivery timed out"), None, None,
+                  "Unable to enable publisher confirms", id="confirm-timeout",
+              ),
+              pytest.param(
+                  None, None, pika.exceptions.ChannelWrongStateError("closing"), None,
+                  "Unable to enable publisher confirms", id="return-callback-raises",
+              ),
+              pytest.param(
+                  None, None, None, pika.exceptions.ChannelClosedByBroker(406, "PRECONDITION_FAILED"),
+                  "Unable to set up the queue", id="set-up-fails",
+              ),
+              pytest.param(
+                  pika.exceptions.AMQPConnectionError("refused"), None, None, None,
+                  "Unable to set up the queue", id="connection-refused",
+              ),
+          ],
+      )
     def test_startup_failure_raises_publish_connection_error(
         self,
         queue_settings: QueueTestSettings,
         channel_error: Exception | None,
         confirm_error: Exception | None,
+        return_callback_error: Exception | None,
         set_up_error: Exception | None,
+        expected_message: str,
     ) -> None:
-        channel = FakeChannel(confirm_error=confirm_error)
+        channel = FakeChannel(confirm_error=confirm_error, return_callback_error=return_callback_error)
         connection = create_autospec(QueueConnection, instance=True)
+        connection.channel.return_value = channel
+        connection.channel.side_effect = channel_error  # None keeps return_value
+
         with (
             patch.object(QueueManager, "is_ready", return_value=set_up_error is None),
             patch.object(QueueManager, "set_up_queue", side_effect=set_up_error),
+            pytest.raises(PublishConnectionError, match=expected_message) as raised,
         ):
-            get_channel = connection.channel
-            if channel_error is not None:
-                get_channel.side_effect = channel_error
-            else:
-                get_channel.return_value = channel
-            with pytest.raises(PublishConnectionError) as raised:
-                QueueProducer(queue_settings, queue_connection=connection)
+            QueueProducer(queue_settings, queue_connection=connection)
 
-        assert type(raised.value) is PublishConnectionError
         assert raised.value.__cause__ is not None
-
 
 @pytest.mark.integration
 def test_publish_messages_lost_channel_raises_and_does_not_reconnect(
