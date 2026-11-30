@@ -191,7 +191,7 @@ class QueueProducer:
         publish_channel = _PublishChannel(channel)  # the pika channel is kept in .pika_channel
         try:
             publish_channel.enable_confirms()
-        except pika.exceptions.AMQPError as err:
+        except (pika.exceptions.AMQPError, TimeoutError) as err:
             raise PublishConnectionError(f"Unable to enable publisher confirms: {err}") from err
         return publish_channel
 
