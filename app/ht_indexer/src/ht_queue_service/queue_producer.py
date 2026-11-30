@@ -68,7 +68,7 @@ class _PublishChannel:
         # after registering the callback.
         self.pika_channel.confirm_delivery(self._on_confirm)
 
-    def begin(self) -> Future[Literal["ack", "nack", "returned"]] | None:
+    def begin(self) -> Future[Literal["ack", "nack", "returned"]]:
         """Call before basic_publish: a new Future per publish, so an old one can never be reused.
         The future is an object that holds the result or an exception.
         """
