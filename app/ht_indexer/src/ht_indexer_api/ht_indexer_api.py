@@ -7,6 +7,7 @@ import orjson
 import requests
 from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HtSolrConnection, HtSolrParameters
 from requests.auth import HTTPBasicAuth
 
 logger = get_ht_logger(name=__name__)
@@ -51,6 +52,18 @@ class HTSolrAPI:
         """
         validate_timeout_seconds("read_timeout", read_timeout)
         validate_timeout_seconds("connect_timeout", connect_timeout)
+        self.connection = HtSolrConnection(
+            HtSolrParameters(
+                url=solr_params.url,
+                username=solr_params.username,
+                password=None
+                if solr_params.password is None
+                else solr_params.password.get_secret_value(),
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+            )
+        )
+
         self.url = solr_params.url
         self.auth: HTTPBasicAuth | None
         if solr_params.username and solr_params.password:
@@ -61,30 +74,8 @@ class HTSolrAPI:
         self.timeout = (connect_timeout, read_timeout)
 
     def get_solr_status(self) -> requests.Response:
+        return self.connection.get_solr_status()
         response = requests.get(self.url, timeout=self.timeout)
-        return response
-
-    def index_document(
-        self, xml_data: dict[str, Any], content_type: str = "application/json"
-    ) -> requests.Response:
-        """Feed a JSON object, create an XML string to index the document into SOLR
-        "Content-Type": "application/json"
-        """
-        try:
-            response = requests.post(
-                f"{self.url.replace('#/', '')}update/json/docs",
-                headers={"Content-Type": content_type},
-                json=xml_data,
-                auth=self.auth,
-                timeout=self.timeout,
-                params={
-                    "commit": "true",
-                },
-            )
-            response.raise_for_status()
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Error in indexing document: {e}")
-            raise e
         return response
 
     def index_documents(
@@ -95,65 +86,27 @@ class HTSolrAPI:
         :raises requests.exceptions.HTTPError: If Solr answers with an error status (4xx or 5xx)
         :raises requests.exceptions.RequestException: If the request fails (connection, timeout)
         """
-        response = requests.post(
-            f"{self.url.replace('#/', '')}{solr_url_json}",
-            headers={"Content-Type": "application/json"},
-            auth=self.auth,
-            timeout=self.timeout,
-            data=orjson.dumps(list_documents),
-        )
-        response.raise_for_status()
-        return response
+        return self.connection.post(endpoint=solr_url_json, data=orjson.dumps(list_documents))
 
-    def index_documents_by_file(
-        self, path: str | Path, list_documents: list[str], solr_url_json: str = "update/json/docs"
+    def index_documents_from_file(
+        self, file: Path | str, solr_url_json: str = "update/json/docs"
     ) -> requests.Response:
-        """Read files from a folder and feed them into SOLR for indexing, one request per file.
+        """Read a file feed it into SOLR for indexing
 
         :raises requests.exceptions.HTTPError: If Solr answers with an error status (4xx or 5xx).
-        Files before the failing one have already been sent.
         :raises requests.exceptions.RequestException: If a request fails (connection, timeout)
-        :raises ValueError: If there are no files to send
-        :return: The response to the last file
+        :return: The response
         """
-        if not list_documents:
-            raise ValueError("list_documents must have at least one file")
-        data_path = Path(path)
-        for doc in list_documents:
-            doc_path = f"{data_path}/{doc}"
-            doc_path = doc_path.replace(" ", "+")
-            logger.info(f"Indexing {doc_path}")
-            with open(doc_path, "rb") as xml_file:
-                data_dict = xml_file.read()
-                response = requests.post(
-                    f"{self.url.replace('#/', '')}{solr_url_json}?commit=true",
-                    headers={"Content-Type": "application/json"},
-                    auth=self.auth,
-                    timeout=self.timeout,
-                    data=data_dict,
-                    params={
-                        "commit": "true",
-                    },
-                )
-                response.raise_for_status()
+        logger.info(f"Indexing {file}")
+        with open(file, "rb") as fh:
+            return self.connection.post(endpoint=solr_url_json, data=fh.read())
 
-        return response
-
-    def send_solr_request(self, solr_host: str, solr_params: dict[str, Any]) -> requests.Response:
+    def send_solr_request(self, endpoint: str, solr_params: dict[str, Any]) -> requests.Response:
         """
         Send a request to Solr and return the response.
         """
-        # try ... except block to catch any exception raised by the Solr connection
         try:
-            response = requests.post(
-                f"{solr_host}",
-                params=solr_params,
-                auth=self.auth,
-                timeout=self.timeout,
-                headers={"Content-type": "application/json"},
-            )
-            response.raise_for_status()
-            return response
+            return self.connection.post(endpoint=endpoint, params=solr_params, data=None)
         except requests.exceptions.RequestException as e:
             logger.info(f"Error {e} in query: {solr_params}")
             raise e

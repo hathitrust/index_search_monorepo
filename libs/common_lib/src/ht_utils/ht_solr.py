@@ -1,0 +1,76 @@
+from typing import Annotated
+
+import requests
+from pydantic import AfterValidator, Field, PositiveFloat, SecretStr
+from pydantic_settings import BaseSettings
+from requests.auth import HTTPBasicAuth
+
+from ht_utils.ht_logger import get_ht_logger
+
+logger = get_ht_logger(name=__name__)
+
+
+class HtSolrParameters(BaseSettings):
+    @staticmethod
+    def remove_empty(value: str | None) -> str | None:
+        return value if value else None
+
+    # TODO ensure url ends in trailing / exactly (not #/)
+    url: str = Field(min_length=1)
+    username: Annotated[str | None, AfterValidator(remove_empty)] = None
+    password: Annotated[SecretStr | None, AfterValidator(remove_empty)] = None
+    # Seconds to wait for Solr to accept the connection.
+    # This includes time spent sending data to solr
+    connect_timeout: PositiveFloat = 10.0
+    # Seconds to wait for Solr to send data. It is the longest silence allowed between bytes, not a limit
+    # on the whole request, so a slow batch that keeps sending data does not hit it.
+    read_timeout: PositiveFloat = 120.0
+
+
+# to instantiate:
+# HtSolrParameters(_env_prefix="solr_full_text_ro_")
+
+
+class HtSolrConnection:
+    def __init__(
+        self,
+        solr_params: HtSolrParameters,
+    ):
+        """
+        :param solr_params: The Solr connection parameters, including URL and optionally user and password
+        """
+        self.url = solr_params.url
+        self.auth: HTTPBasicAuth | None
+        if solr_params.username and solr_params.password:
+            self.auth = HTTPBasicAuth(solr_params.username, solr_params.password.get_secret_value())
+        else:
+            self.auth = None
+
+        self.timeout = (solr_params.connect_timeout, solr_params.read_timeout)
+
+    def get_solr_status(self) -> requests.Response:
+        response = requests.get(self.url, timeout=self.timeout)
+        return response
+
+    def post(
+        self, endpoint: str, data: bytes | str | None, params: dict[str, str] | None = None
+    ) -> requests.Response:
+        """
+        POST a request to Solr and return the response.
+
+        :param endpoint The path to request in solr, for example update/json/docs
+        :param data The data to post - must be JSON
+        :param params A dictionary of additional parameters to send
+        :raises requests.exceptions.RequestException: If a request fails (connection, timeout)
+        """
+        breakpoint()
+        response = requests.post(
+            self.url + endpoint.lstrip("/"),
+            params=params,
+            auth=self.auth,
+            timeout=self.timeout,
+            data=data,
+            headers={"Content-type": "application/json"},
+        )
+        response.raise_for_status()
+        return response

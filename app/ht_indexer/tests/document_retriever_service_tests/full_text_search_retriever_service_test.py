@@ -65,14 +65,14 @@ def _solr_output_one_record_five_items() -> dict[str, Any]:
 
 
 def _items_for(
-    service: FullTextSearchRetrieverQueueService, ids: list[str], by_field: str, sorl: HTSolrAPI
+    service: FullTextSearchRetrieverQueueService, ids: list[str], by_field: str, solr: HTSolrAPI
 ) -> list[CatalogItemMetadata]:
 
     # Build the query to retrieve the total of documents to process
     query = make_solr_term_query(ids, by_field)
 
     # Retrieve the documents from Solr
-    output = json.loads(service.retrieve_documents_from_solr(query, sorl).content.decode("utf-8"))
+    output = json.loads(service.retrieve_documents_from_solr(query, solr).content.decode("utf-8"))
 
     # Generate the metadata for the documents
     return FullTextSearchRetrieverQueueService.generate_chunk_metadata(ids, output, by_field).items
@@ -168,6 +168,8 @@ class TestFullTextRetrieverService:
 
         query = make_solr_term_query(list_documents, by_field="item")
 
+        # TODO why did this work before if we were providing solr_client here (with a fake URL?)
+        breakpoint()
         response = get_document_retriever_service.retrieve_documents_from_solr(query, solr_client)
 
         output = json.loads(response.content.decode("utf-8"))
@@ -442,10 +444,7 @@ class TestFullTextRetrieverService:
 
         service.retrieve_documents_from_solr("id:1", solr_retriever)
 
-        assert (
-            solr_retriever.send_solr_request.call_args.kwargs["solr_host"]
-            == f"{FAKE_CATALOG_URL}/query"
-        )
+        assert solr_retriever.send_solr_request.call_args.kwargs["endpoint"] == "query"
 
 
 MAIN_HT_ID = "mdp.39015078560292"
