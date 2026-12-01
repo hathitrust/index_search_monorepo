@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, cast
-from unittest.mock import PropertyMock, create_autospec, patch
+from unittest.mock import create_autospec, patch
 
 import pika.exceptions
 import pytest
@@ -190,6 +190,8 @@ class FakeChannel:
       "none"   no reply (a lost confirm; the producer must time out)
     """
 
+    is_closed = False  # a class default, so a subclass can turn it into a property
+
     def __init__(
         self,
         publish_error: Exception | None = None,
@@ -204,8 +206,8 @@ class FakeChannel:
         self.confirm_error = confirm_error
         self.return_callback_error = return_callback_error
         self.outcome = outcome
-        self.is_closed = False
-        self.confirm_enabled = False
+        # True once confirm_delivery ran after add_on_return_callback, the order AC1 requires
+        self.confirms_enabled_after_return_callback = False
         # It is a list that FakeChannel fills with the keyword arguments of every basic_publish call.
         # It lets a test check what the producer sent, since there is no broker to look at.
         self.publish_calls: list[dict[str, Any]] = []
@@ -218,7 +220,7 @@ class FakeChannel:
         if self.confirm_error is not None:
             raise self.confirm_error
         self._on_confirm = ack_nack_callback
-        self.confirm_enabled = True
+        self.confirms_enabled_after_return_callback = self._on_return is not None
 
     def basic_publish(self, **kwargs: Any) -> None:
         # Each entry is a dict such as {"exchange": ..., "routing_key": ..., "body": ...}
@@ -268,6 +270,16 @@ class FakeChannel:
         self.is_closed = True
 
 
+def close_channel(producer: QueueProducer) -> None:
+    """The main channel was closed before the publish."""
+    cast(FakeChannel, producer.channel.pika_channel).is_closed = True
+
+
+def start_another_publish(producer: QueueProducer) -> None:
+    """A publish is already waiting for its confirm on the main channel."""
+    producer.channel.begin()
+
+
 @pytest.fixture
 def make_fake_producer(
     queue_settings: QueueTestSettings,
@@ -313,7 +325,7 @@ class TestPublishWithFakeChannel:
 
         producer.publish_messages(message)
 
-        assert channel.confirm_enabled
+        assert channel.confirms_enabled_after_return_callback
         assert len(channel.publish_calls) == 1
         assert channel.publish_calls[0]["mandatory"] is True
         assert channel.publish_calls[0]["routing_key"] == producer.queue_manager.queue_name
@@ -359,13 +371,34 @@ class TestPublishWithFakeChannel:
         assert get_channel.call_count == 1  # no reconnect: the channel was opened once, in __init__
         assert channel.close_calls == [5]  # the channel is retired
 
-    def test_closed_channel_raises_connection_error_without_publishing(
-        self, make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]]
+    @pytest.mark.parametrize(
+        ("make_unusable", "expected_message"),
+        [
+            pytest.param(
+                close_channel, "Channel closed before publish", id="closed-before-publish"
+            ),
+            pytest.param(
+                # One publish in flight per channel: a second one must not share its confirm state
+                start_another_publish,
+                "Another publish is in flight on this channel",
+                id="another-publish-in-flight",
+            ),
+        ],
+    )
+    def test_publish_messages_unusable_channel_raises_connection_error_without_publishing(
+        self,
+        make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]],
+        make_unusable: Callable[[QueueProducer], None],
+        expected_message: str,
     ) -> None:
+        """Nothing is sent, nothing reconnects, and the channel is not retired: a publish in flight keeps it."""
         producer, channel, get_channel = make_fake_producer()
-        channel.is_closed = True
+        make_unusable(producer)
 
-        with capture_logs() as entries, pytest.raises(PublishConnectionError):
+        with (
+            capture_logs() as entries,
+            pytest.raises(PublishConnectionError, match=expected_message),
+        ):
             producer.publish_messages(message)
 
         assert_log_entry(
@@ -377,12 +410,23 @@ class TestPublishWithFakeChannel:
 
         assert channel.publish_calls == []
         assert get_channel.call_count == 1
+        assert channel.close_calls == []
 
     @pytest.mark.parametrize(
-        ("outcome", "expected_error"),
+        ("outcome", "expected_error", "expected_message"),
         [
-            pytest.param("nack", PublishRefusedError, id="nack-refused"),
-            pytest.param("return", PublishUnroutableError, id="return-unroutable"),
+            pytest.param(
+                "nack",
+                PublishRefusedError,
+                "Message ht_id=12345678 was nacked by the broker",
+                id="nack-refused",
+            ),
+            pytest.param(
+                "return",
+                PublishUnroutableError,
+                "Message ht_id=12345678 was returned: no queue bound",
+                id="return-unroutable",
+            ),
         ],
     )
     def test_publish_messages_broker_outcome_raises_our_error(
@@ -390,11 +434,12 @@ class TestPublishWithFakeChannel:
         make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]],
         outcome: str,
         expected_error: type[PublishError],
+        expected_message: str,
     ) -> None:
         """Test to check the errors raise from broker confirms (nack/return)"""
         producer, channel, get_channel = make_fake_producer(outcome=outcome)
 
-        with pytest.raises(expected_error):
+        with pytest.raises(expected_error, match=expected_message):
             producer.publish_messages(message)
 
         assert len(channel.publish_calls) == 1  # no retry
@@ -434,24 +479,27 @@ class TestPublishWithFakeChannel:
 
 
 @pytest.mark.parametrize(
-    ("publish_error", "set_up_results"),
+    ("publish_error", "broken_outcome", "set_up_results"),
     [
         pytest.param(
             pika.exceptions.ChannelClosed(406, "PRECONDITION_FAILED"),
+            "ack",
             [None, None],
             id="publish-fails",
         ),
-        pytest.param(None, [TimeoutError("timed out"), None], id="set-up-timeout"),
+        pytest.param(None, "ack", [TimeoutError("timed out"), None], id="set-up-timeout"),
+        pytest.param(None, "none", [None, None], id="outcome-unknown"),
     ],
 )
 def test_thread_channel_is_dropped_after_a_failure_and_opened_again_next_time(
     make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]],
     publish_error: Exception | None,
+    broken_outcome: str,
     set_up_results: list[Exception | None],
 ) -> None:
-    """A broken or half set up thread channel must not be reused by that thread."""
+    """A broken, half set up or retired thread channel must not be reused by that thread."""
     producer, _, get_channel = make_fake_producer()
-    broken = FakeChannel(publish_error)
+    broken = FakeChannel(publish_error, outcome=broken_outcome)
     healthy = FakeChannel()
     get_channel.side_effect = [broken, healthy]
     results: list[str] = []
@@ -464,7 +512,10 @@ def test_thread_channel_is_dropped_after_a_failure_and_opened_again_next_time(
             except PublishConnectionError:
                 results.append("connection-error")
 
-    with patch.object(QueueManager, "set_up_queue", side_effect=set_up_results):
+    with (
+        patch.object(QueueManager, "set_up_queue", side_effect=set_up_results),
+        patch("ht_queue_service.queue_producer.PUBLISH_CONFIRM_TIMEOUT", 0.2),
+    ):
         worker = threading.Thread(target=publish_twice)
         worker.start()
         worker.join()
@@ -494,6 +545,33 @@ def test_thread_channel_that_cannot_be_opened_raises_publish_connection_error(
     assert len(errors) == 1
     assert type(errors[0]) is PublishConnectionError
     assert isinstance(errors[0].__cause__, RuntimeError)
+
+
+def test_publish_messages_two_threads_resolve_their_own_confirms(
+    make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]],
+) -> None:
+    """Each thread waits on its own channel's confirm: a nack for one thread does not answer the other."""
+    producer, _, get_channel = make_fake_producer()
+    first, second = FakeChannel(outcome="none"), FakeChannel(outcome="none")
+    get_channel.side_effect = [first, second]
+
+    with (
+        patch.object(QueueManager, "set_up_queue"),
+        patch(
+            "ht_queue_service.queue_producer.PUBLISH_CONFIRM_TIMEOUT", 3
+        ),  # a regression fails, not hangs
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        first_publish = executor.submit(producer.publish_messages, message)
+        assert first.published.wait(timeout=2)
+        second_publish = executor.submit(producer.publish_messages, message)
+        assert second.published.wait(timeout=2)  # both publishes are now waiting
+
+        second.send_nack()
+        first.send_ack()
+
+        assert first_publish.result(timeout=2) is None
+        assert isinstance(second_publish.exception(timeout=2), PublishRefusedError)
 
 
 def test_publish_messages_blocks_until_ack(
@@ -567,7 +645,7 @@ class TestProducerStartup:
                 pika.exceptions.ChannelWrongStateError("closing"),
                 None,
                 None,
-                "Unable to enable publisher confirms",
+                "Unable to enable publisher confirms: closing",
                 id="confirm-fails",
             ),
             pytest.param(
@@ -575,7 +653,7 @@ class TestProducerStartup:
                 TimeoutError("confirm_delivery timed out"),
                 None,
                 None,
-                "Unable to enable publisher confirms",
+                "Unable to enable publisher confirms: confirm_delivery timed out",
                 id="confirm-timeout",
             ),
             pytest.param(
@@ -583,7 +661,7 @@ class TestProducerStartup:
                 None,
                 pika.exceptions.ChannelWrongStateError("closing"),
                 None,
-                "Unable to enable publisher confirms",
+                "Unable to enable publisher confirms: closing",
                 id="return-callback-raises",
             ),
             pytest.param(
@@ -653,35 +731,72 @@ class TestProducerStartup:
         assert isinstance(raised.value.__cause__, TimeoutError)
 
 
-def test_publish_messages_late_ack_after_timeout_is_ignored() -> None:
-    """Test that a late ack is ignored: the producer has already raised PublishConnectionError and discarded the channel."""
-
+@pytest.mark.parametrize(
+    "send_late_confirm",
+    [
+        pytest.param(FakeChannel.send_ack, id="late-ack"),
+        pytest.param(FakeChannel.send_nack, id="late-nack"),
+    ],
+)
+def test_retired_channel_late_confirm_is_ignored(
+    send_late_confirm: Callable[[FakeChannel], None],
+) -> None:
+    """A confirm after retirement answers nobody: the caller already got PublishConnectionError."""
     channel = FakeChannel(outcome="none")
     publish_channel = _PublishChannel(cast(Channel, channel))
     publish_channel.enable_confirms()
     abandoned = publish_channel.begin()
     publish_channel.retire()
 
-    channel.send_ack()
+    send_late_confirm(channel)
 
     assert not abandoned.done()
 
 
+class AckWhileGivingUpChannel(FakeChannel):
+    """The broker's ack lands just as the producer checks is_closed to decide to give up."""
+
+    @property
+    def is_closed(self) -> bool:  # type: ignore[override]  # a read-only stand-in for the attribute
+
+        self.send_ack()
+        return False
+
+
+def test_await_outcome_confirm_racing_timeout_resolves_once() -> None:
+    """An ack that lands as the wait gives up is the outcome, and the channel is not retired."""
+    channel = AckWhileGivingUpChannel(outcome="none")
+    publish_channel = _PublishChannel(cast(Channel, channel))
+    publish_channel.enable_confirms()
+    pending = publish_channel.begin()
+
+    with patch("ht_queue_service.queue_producer.PUBLISH_CONFIRM_TIMEOUT", 0):
+        outcome = publish_channel.await_outcome(pending)
+
+    assert (outcome, channel.close_calls) == ("ack", [])
+
+
 @pytest.mark.parametrize(
-    "close_error",
+    ("close_error", "expected_warnings"),
     [
-        pytest.param(None, id="close-succeeds"),
-        pytest.param(RuntimeError("connection closed"), id="close-fails"),
+        pytest.param(None, [], id="close-succeeds"),
+        pytest.param(
+            RuntimeError("connection closed"), ["Error closing a retired channel"], id="close-fails"
+        ),
     ],
 )
-def test_retire_closes_channel_with_bounded_timeout(close_error: Exception | None) -> None:
-    """Test if a close channel is retired. The close is bounded to 5 s, and its errors are swallowed."""
+def test_retire_closes_channel_with_bounded_timeout(
+    close_error: Exception | None, expected_warnings: list[str]
+) -> None:
+    """Test if a close channel is retired. The close is bounded to 5 s, and its errors are logged and swallowed."""
     channel = FakeChannel()
     channel.close_error = close_error
 
-    _PublishChannel(cast(Channel, channel)).retire()  # must not raise, even if close() does
+    with capture_logs() as entries:
+        _PublishChannel(cast(Channel, channel)).retire()  # must not raise, even if close() does
 
     assert channel.close_calls == [5]
+    assert [e["event"] for e in entries if e["log_level"] == "warning"] == expected_warnings
 
 
 def test_publish_messages_main_thread_after_unknown_outcome_raises_connection_error(
@@ -705,20 +820,41 @@ def test_publish_messages_main_thread_after_unknown_outcome_raises_connection_er
 
 
 @pytest.mark.integration
-def test_publish_messages_lost_channel_raises_and_does_not_reconnect(
+@pytest.mark.parametrize(
+    ("closed_before_publish", "expected_log"),
+    [
+        pytest.param(True, "Connection lost, message not published", id="closed-before-publish"),
+        pytest.param(False, "Publish outcome unknown, not retried", id="closed-while-waiting"),
+    ],
+)
+def test_publish_messages_lost_connection_raises_and_does_not_reconnect(
     make_producer: Callable[..., QueueProducer],
+    closed_before_publish: bool,
+    expected_log: str,
 ) -> None:
-    """Test that an AMQPError from basic_publish retires the channel."""
+    """Against RabbitMQ: a really closed connection is detected, logged by when it closed, and never reopened."""
     producer = make_producer()
-    original_channel = producer.channel
+    if closed_before_publish:
+        producer.queue_connection.close()
+        lose_connection: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+    else:
+        # basic_publish sends nothing and drops the connection, so no confirm can beat the closure
+        lose_connection = patch.object(
+            Channel, "basic_publish", side_effect=lambda **_: producer.queue_connection.close()
+        )
+    started = time.monotonic()
 
     with (
-        patch.object(Channel, "is_closed", new_callable=PropertyMock, return_value=True),
+        lose_connection,
+        patch.object(QueueConnection, "channel") as open_channel,
+        capture_logs() as entries,
         pytest.raises(PublishConnectionError),
     ):
         producer.publish_messages(message)
 
-    assert producer.channel is original_channel  # the producer did not open a new channel
+    assert time.monotonic() - started < 1  # seen through is_closed, not PUBLISH_CONFIRM_TIMEOUT
+    assert_log_entry(entries, event=expected_log, log_level="error", ht_id=message["ht_id"])
+    open_channel.assert_not_called()  # no reconnect
 
 
 @pytest.mark.integration

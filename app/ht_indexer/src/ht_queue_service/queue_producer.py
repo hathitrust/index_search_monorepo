@@ -2,7 +2,7 @@ import json
 import threading
 import time
 from concurrent.futures import Future
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import pika.exceptions
 from ht_utils.ht_errors import HTError
@@ -19,6 +19,7 @@ logger = get_ht_logger(name=__name__)
 DELIVERY_MODE_PERSISTENT = 2  # Make message persistent
 PUBLISH_CONFIRM_TIMEOUT = 30.0  # seconds; no confirm in this time means the outcome is unknown
 CHANNEL_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a retired channel
+CLOSED_POLL_INTERVAL = 0.5  # seconds; keeps closure detection inside the 1 s the card requires
 
 PublishOutcome = Literal["ack", "nack", "returned"]
 
@@ -52,8 +53,9 @@ class _PublishChannel:
     """A channel plus its publisher-confirm state.
 
     pika calls on_return and on_confirm on the channel's worker thread; publish_messages waits on a
-    Future in the caller's thread. One publish is in flight per channel, so no delivery tags are needed.
-    pika calls on_return before on_confirm for the same message (same worker thread).
+    Future in the caller's thread, so the state is guarded by a lock. begin() allows one publish in
+    flight per channel, so no delivery tags are needed. Both callbacks share the worker thread, so
+    on_return runs before the on_confirm of the same message.
     """
 
     def __init__(self, channel: Channel) -> None:
@@ -64,23 +66,19 @@ class _PublishChannel:
         self._retired = False
 
     def enable_confirms(self) -> None:
-        # Return callback first: the blocking confirm_delivery() below runs on the same I/O loop, so a dead
-        # channel makes it raise. A failure of add_on_return_callback itself is only logged by pika.
-        # As we use mandatory=True, we should add_on_return_callback() to know that the message has been rejected and
-        # returned by the server.
+        # add_on_return_callback only schedules the registration on the IOLoop and logs a failure there.
+        # The blocking confirm_delivery() runs on that IOLoop after it, so a dead channel makes it raise.
         self.pika_channel.add_on_return_callback(self._on_return)
-        # Use this callback to be notified by the broker when a message has been confirmed (ack) or rejected (nack).
-        # The callback is called on the same I/O loop as the publish, so it is safe to call confirm_delivery()
-        # after registering the callback.
         self.pika_channel.confirm_delivery(self._on_confirm)
 
-    def begin(self) -> Future[Literal["ack", "nack", "returned"]]:
-        """Call before basic_publish: a new Future per publish, so an old one can never be reused.
-        The future is an object that holds the result or an exception.
-        """
+    def begin(self) -> Future[PublishOutcome]:
+        """Call before basic_publish: a new Future per publish, so an old outcome can never be reused."""
         with self._lock:
             if self._retired:
                 raise PublishConnectionError("Channel retired after an unknown publish outcome")
+            if self._pending is not None and not self._pending.done():
+                # Without delivery tags, a second publish could take the first one's confirm
+                raise PublishConnectionError("Another publish is in flight on this channel")
             self._returned = False
             self._pending = Future()
             return self._pending
@@ -109,11 +107,16 @@ class _PublishChannel:
         deadline = time.monotonic() + PUBLISH_CONFIRM_TIMEOUT
         while True:
             try:
-                return future.result(timeout=0.5)
+                return future.result(timeout=CLOSED_POLL_INTERVAL)
             except TimeoutError:
                 # A dead connection fires no callback, so poll the channel instead of waiting out the timeout
                 if self.pika_channel.is_closed or time.monotonic() > deadline:
-                    self.retire()
+                    with self._lock:
+                        # A confirm that won the race is the outcome; otherwise none is accepted after this
+                        if future.done():
+                            return future.result()
+                        self._retired = True
+                    self._close()
                     raise _UnknownOutcomeError(
                         "No broker confirm: channel closed or timed out"
                     ) from None
@@ -122,6 +125,9 @@ class _PublishChannel:
         """Never use this channel again: a late confirm must not answer another publish."""
         with self._lock:
             self._retired = True
+        self._close()
+
+    def _close(self) -> None:
         try:
             # Outside the lock: close() runs queued callbacks, and they take the lock
             self.pika_channel.close(timeout=CHANNEL_CLOSE_TIMEOUT)
@@ -131,28 +137,27 @@ class _PublishChannel:
 
 class QueueProducer:
     """
-    Publish messages to a RabbitMQ queue with automatic queue setup and per-thread channels.
-
     This producer:
-    - Creates a channel via `QueueConnection` and ensures the target queue/exchange are declared
-      and ready via `QueueManager`.
-    - Uses a thread-local channel for each non-main thread to avoid sharing non-thread-safe
-      Pika channels across threads.
+    - Opens its channels on the given `QueueConnection` and ensures the target queue/exchange
+      are declared and ready via `QueueManager`.
+    - Owns one channel per thread: the main thread uses `self.channel`, every other thread
+      opens its own on first publish. A channel has one publish in flight at a time.
     - Makes published messages persistent (delivery mode = 2) and JSON-encodes payloads.
     - Turns on publisher confirms and publishes with `mandatory=True`, so a nacked or
       unroutable message raises instead of being lost silently.
     - Never reconnects: a lost connection raises `PublishConnectionError`.
 
     Attributes:
-        channel: The primary channel used by the main thread.
+        queue_connection: The connection the producer's channels are opened on.
+        channel: The main thread's channel. After an unknown publish outcome it stays retired.
         _thread_local: Thread-local storage where per-thread channels are cached.
         queue_manager: Manages queue/exchange declaration and readiness checks.
 
     Notes:
-        - Channels are not thread-safe. Each non-main thread gets its own channel.
         - Publishing is not retried. It raises `PublishRefusedError` (nack),
-          `PublishUnroutableError` (returned) or `PublishConnectionError` (connection lost).
-          Oversized messages raise `MessageTooLargeError` before any publish attempt.
+          `PublishUnroutableError` (returned) or `PublishConnectionError` (connection lost
+          or outcome unknown). Oversized messages raise `MessageTooLargeError` before any
+          publish attempt.
     """
 
     def __init__(self, queue_settings: QueueSettings, queue_connection: QueueConnection) -> None:
@@ -161,32 +166,17 @@ class QueueProducer:
 
         :param queue_settings: queue configuration object containing queue_name, exchange_name,
         exchange_type, durable, routing_key, and queue_arguments.
-        :param queue_connection: An open QueueConnection.
-
-        Behaviour:
-        - Build a ChannelCreator and opens an initial channel for the main thread.
-        - Initialize thread-local storage for per-thread channels.
-        - Build a QueueManager to handle queue/exchange setup.
-        - Turn on publisher confirms on the channel.
-        - Check if the queue is ready; if not, set it up.
-
+        :param queue_connection: An open QueueConnection; the producer does not close it.
+        :raises PublishConnectionError: when the channel, publisher confirms or the queue
+            cannot be set up.
         """
-        # Define credentials (user/password) as environment variables
-        # declaring the credentials needed for connection like host, port, username, password, exchange etc
-
         self.queue_connection = queue_connection
 
         try:
-            # Object to create channels
             self.channel = self._open_channel()
-
-            # Thread-local storage for channels (for multi-threading support)
             self._thread_local = threading.local()
-
-            # Object to create the queue and manage its setup and attributes
             self.queue_manager = QueueManager(queue_settings)
 
-            # Ensure the queue is ready when the producer is initialized
             if not self.queue_manager.is_ready(self.channel.pika_channel):
                 logger.warning("Queue setup not ready. Initializing channel and setup.")
                 # is_ready() leaves the channel closed when the queue is missing: open a new one
@@ -207,7 +197,7 @@ class QueueProducer:
             raise PublishConnectionError(f"Unable to establish a RabbitMQ channel: {err}") from err
         if channel is None:
             raise PublishConnectionError("Unable to establish a RabbitMQ channel")
-        publish_channel = _PublishChannel(channel)  # the pika channel is kept in .pika_channel
+        publish_channel = _PublishChannel(channel)
         try:
             publish_channel.enable_confirms()
         except (pika.exceptions.AMQPError, TimeoutError) as err:
@@ -221,30 +211,21 @@ class QueueProducer:
         if threading.current_thread() is not threading.main_thread():
             self._thread_local.channel = None
 
-    def _get_thread_channel(self) -> _PublishChannel | None:
-        """
-        Get a thread-local channel. Creates one if it doesn't exist for this thread.
-        For single-threaded usage (main thread), returns the original self.channel for compatibility.
-
-        Notes:
-            Channels must not be shared across threads. Each non-main thread gets its own channel.
-        """
-        # Check if we're in the main thread (backward compatibility)
+    def _get_thread_channel(self) -> _PublishChannel:
+        """Return this thread's channel, opening and setting one up on a non-main thread's first use."""
         if threading.current_thread() is threading.main_thread():
             return self.channel
 
-        # For other threads, use thread-local channels
-        if not getattr(self._thread_local, "channel", None):
-            publish_channel = self._open_channel()
+        channel: _PublishChannel | None = getattr(self._thread_local, "channel", None)
+        if channel is None:
+            channel = self._open_channel()
             try:
-                # Set up queue for this thread's channel
-                self.queue_manager.set_up_queue(publish_channel.pika_channel)
+                self.queue_manager.set_up_queue(channel.pika_channel)
             except (pika.exceptions.AMQPError, TimeoutError) as err:
                 raise PublishConnectionError(f"Unable to set up the queue: {err}") from err
             # Cached only once set up: after a failure the next publish starts with a new channel
-            self._thread_local.channel = publish_channel
-
-        return cast(_PublishChannel | None, self._thread_local.channel)
+            self._thread_local.channel = channel
+        return channel
 
     def publish_messages(self, queue_message: dict[str, Any]) -> None:
         # TODO: Define a dataclass for the queue message to ensure type safety and validation
@@ -298,16 +279,14 @@ class QueueProducer:
         publish_channel: _PublishChannel | None = None
         try:
             publish_channel = self._get_thread_channel()
-            if publish_channel is None or publish_channel.pika_channel.is_closed:
+            if publish_channel.pika_channel.is_closed:
                 raise PublishConnectionError(
                     f"Channel closed before publish (queue: {self.queue_manager.queue_name}), ht_id={ht_id}"
                 )
-            # Initialize a new Future for this publish, so an old one can never be reused.
-            # The future is an object that holds the result or an exception.
             outcome_future = publish_channel.begin()
 
-            # Publish the message with mandatory=True to ensure it is routed to a queue.
-            # It schedules the write on pika's IOLoop thread and returns immediately. Nothing is confirmed yet.
+            # Only schedules the write on pika's IOLoop thread: nothing is confirmed when it returns.
+            # mandatory=True makes the broker return a message no queue is bound to receive.
             publish_channel.pika_channel.basic_publish(
                 exchange=self.queue_manager.main_exchange_name,
                 routing_key=self.queue_manager.queue_name,
@@ -317,7 +296,7 @@ class QueueProducer:
                 ),  # make a message persistent
                 mandatory=True,
             )
-            # Block until the broker confirms; is_closed is checked every 0.5 s
+            # Blocks until the broker confirms, the channel closes or PUBLISH_CONFIRM_TIMEOUT passes
             outcome = publish_channel.await_outcome(outcome_future)
         except _UnknownOutcomeError as err:
             self._discard_thread_channel()
