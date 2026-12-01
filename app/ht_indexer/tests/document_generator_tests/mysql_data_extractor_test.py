@@ -99,8 +99,7 @@ class TestMysqlMetadataExtractorDatabaseErrors:
 class TestMysqlMetadataExtractorDatabaseRetry:
     """A transient MySQL error causes the query to be retried a bounded number of times before raising."""
 
-    # FIXME: rename when changed to retrieve_mysql_data call
-    def test_run_query_retries_until_success(self) -> None:
+    def test_retrieve_mysql_data_retries_until_success(self) -> None:
         db_conn = Mock()
         err = sqlalchemy.exc.OperationalError(
             statement="SELECT * FROM test", params={}, orig=Exception("something went wrong")
@@ -110,7 +109,7 @@ class TestMysqlMetadataExtractorDatabaseRetry:
         entry = extractor.retrieve_mysql_data("mdp.39015012345678")
         assert entry == {"coll_id": [0]}
 
-    def test_run_query_raises_after_exhausting_retries(self) -> None:
+    def test_retrieve_mysql_data_raises_after_exhausting_retries(self) -> None:
         db_conn = Mock()
         err = sqlalchemy.exc.OperationalError(
             statement="SELECT * FROM test", params={}, orig=Exception("something went wrong")
