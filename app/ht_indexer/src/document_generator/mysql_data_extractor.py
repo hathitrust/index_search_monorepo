@@ -23,6 +23,7 @@ def create_coll_id_field(large_coll_id_result: list[dict[str, Any]]) -> dict[str
         return {"coll_id": [0]}
 
 
+"""
 def create_ht_heldby_brlm_field(heldby_brlm: list[dict[str, Any]]) -> dict[str, Any]:
     list_brl_members = [member_id.get("member_id") for member_id in heldby_brlm]
     return {"ht_heldby_brlm": list_brl_members}
@@ -31,6 +32,7 @@ def create_ht_heldby_brlm_field(heldby_brlm: list[dict[str, Any]]) -> dict[str, 
 def create_ht_heldby_field(heldby_brlm: list[dict[str, Any]]) -> dict[str, Any]:
     list_brl_members = [member_id.get("member_id") for member_id in heldby_brlm]
     return {"ht_heldby": list_brl_members}
+"""
 
 
 def extract_namespace_and_id(document_id: str) -> tuple[str | None, str | None]:
@@ -84,6 +86,7 @@ class MysqlMetadataExtractor:
         logger.info("MySQL query", ht_id=doc_id, query=query, params=params)
         return self._run_query(doc_id, query, params=params)
 
+    """
     def add_ht_heldby_field(self, doc_id: str) -> list[dict[str, Any]]:
         query = "SELECT member_id FROM holdings_htitem_htmember WHERE volume_id=:doc_id"
         params = {"doc_id": doc_id}
@@ -98,6 +101,7 @@ class MysqlMetadataExtractor:
 
         logger.info("MySQL query", ht_id=doc_id, query=query, params=params)
         return self._run_query(doc_id, query, params=params)
+    """
 
     def retrieve_mysql_data(self, doc_id: str) -> dict[str, Any]:
         entry: dict[str, Any] = {}
