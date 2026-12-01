@@ -18,7 +18,7 @@ DATABASE_SLEEP_MAX_JITTER_MS = 250
 def create_coll_id_field(large_coll_id_result: list[dict[str, Any]]) -> dict[str, Any]:
     if len(large_coll_id_result) > 0:
         # Obtain the list with the unique coll_id from the result
-        return {"coll_id": list(set([item.get("MColl_ID") for item in large_coll_id_result]))}
+        return {"coll_id": sorted(set([item.get("MColl_ID") for item in large_coll_id_result]))}
     else:
         return {"coll_id": [0]}
 

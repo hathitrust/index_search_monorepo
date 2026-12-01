@@ -4,7 +4,11 @@ from unittest.mock import Mock
 
 import pytest
 import sqlalchemy.exc
-from document_generator.mysql_data_extractor import DATABASE_MAX_RETRIES, MysqlMetadataExtractor
+from document_generator.mysql_data_extractor import (
+    DATABASE_MAX_RETRIES,
+    MysqlMetadataExtractor,
+    create_coll_id_field,
+)
 from ht_utils.testing import assert_log_entry, capture_logs
 
 
@@ -50,6 +54,14 @@ class TestMysqlMetadataExtractorBoundParams:
         payload_query = db_conn.query_mysql.call_args.args[0]
 
         assert benign_query == payload_query
+
+
+class TestMysqlMetadataExtractorCollections:
+    def test_create_coll_id_field_with_contents(self) -> None:
+        entry = create_coll_id_field(
+            [{"MColl_ID": 100}, {"MColl_ID": 10}, {"MColl_ID": 9}, {"MColl_ID": 10}]
+        )
+        assert entry == {"coll_id": [9, 10, 100]}
 
 
 class TestMysqlMetadataExtractorLogs:
