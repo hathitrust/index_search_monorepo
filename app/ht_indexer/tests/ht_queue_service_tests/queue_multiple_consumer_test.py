@@ -122,7 +122,6 @@ class TestHTMultipleQueueConsumer:
         producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         producer_instance.publish_messages(one_message)
-        close_channel_and_connection(producer_instance)
 
         # Create our failing consumer instance
         multiple_consumer_instance = TestStartConsumingFail(queue_settings)
@@ -152,9 +151,6 @@ class TestHTMultipleQueueConsumer:
 
         # Publish the message to the queue
         producer_instance.publish_messages(one_message)
-
-        logger.info("Closing the producer channel and connection after publishing the message")
-        close_channel_and_connection(producer_instance)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
@@ -229,10 +225,6 @@ class TestHTMultipleQueueConsumer:
         for message in list_messages:
             # Publish the message
             producer_instance.publish_messages(message)
-
-        # Close the producer channel after publishing all messages
-        logger.info("Closing the producer channel and connection after publishing all messages")
-        close_channel_and_connection(producer_instance)
 
         # Start consuming messages from the main queue
         logger.info(
@@ -317,10 +309,6 @@ class TestHTMultipleQueueConsumer:
         for message in list_messages:
             # Publish the message
             producer_instance.publish_messages(message)
-
-        # Close the producer channel after publishing all messages
-        logger.info("Closing the producer channel and connection after publishing all messages")
-        close_channel_and_connection(producer_instance)
 
         logger.info(
             f"Starting to consume messages from the queue: {multiple_consumer_instance.queue_manager.queue_name}"
