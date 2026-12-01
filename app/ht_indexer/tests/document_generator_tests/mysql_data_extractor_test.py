@@ -1,9 +1,10 @@
+import itertools
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import sqlalchemy.exc
-from document_generator.mysql_data_extractor import MysqlMetadataExtractor
+from document_generator.mysql_data_extractor import DATABASE_MAX_RETRIES, MysqlMetadataExtractor
 from ht_utils.testing import assert_log_entry, capture_logs
 
 
@@ -93,3 +94,34 @@ class TestMysqlMetadataExtractorDatabaseErrors:
 
         # Genuinely empty results are not an error: no rights, and the "no large collection" marker
         assert entry == {"coll_id": [0]}
+
+
+class TestMysqlMetadataExtractorDatabaseRetry:
+    """A transient MySQL error causes the query to be retried a bounded number of times before raising."""
+
+    # FIXME: rename when changed to retrieve_mysql_data call
+    def test_run_query_retries_until_success(self) -> None:
+        db_conn = Mock()
+        err = sqlalchemy.exc.OperationalError(
+            statement="SELECT * FROM test", params={}, orig=Exception("something went wrong")
+        )
+        db_conn.query_mysql.side_effect = itertools.chain([err, err], itertools.repeat([]))
+        extractor = MysqlMetadataExtractor(db_conn)
+        entry = extractor.retrieve_mysql_data("mdp.39015012345678")
+        assert entry == {"coll_id": [0]}
+
+    def test_run_query_raises_after_exhausting_retries(self) -> None:
+        db_conn = Mock()
+        err = sqlalchemy.exc.OperationalError(
+            statement="SELECT * FROM test", params={}, orig=Exception("something went wrong")
+        )
+        db_conn.query_mysql.side_effect = [err for x in range(DATABASE_MAX_RETRIES + 1)]
+        extractor = MysqlMetadataExtractor(db_conn)
+        with capture_logs() as entries:
+            with pytest.raises(sqlalchemy.exc.SQLAlchemyError, match="something went wrong"):
+                extractor.retrieve_mysql_data("mdp.39015012345678")
+        assert_log_entry(entries, event="MySQL retry 1", ht_id="mdp.39015012345678")
+        assert_log_entry(entries, event="MySQL retry 2", ht_id="mdp.39015012345678")
+        assert_log_entry(entries, event="MySQL retry 3", ht_id="mdp.39015012345678")
+        assert_log_entry(entries, event="MySQL retry 4", ht_id="mdp.39015012345678")
+        assert 1 == 1

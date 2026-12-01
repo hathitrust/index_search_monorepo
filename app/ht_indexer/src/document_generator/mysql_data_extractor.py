@@ -1,10 +1,18 @@
+import random
+import time
 from typing import Any
 
+import sqlalchemy.exc
 from catalog_metadata.ht_indexer_config import MAX_ITEM_IDS
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_mysql import HtMysql
 
 logger = get_ht_logger(name=__name__)
+
+# Constants governing database retry and backoff
+DATABASE_MAX_RETRIES = 4
+DATABASE_SLEEP_BASE_MS = 250
+DATABASE_SLEEP_MAX_JITTER_MS = 250
 
 
 def create_coll_id_field(large_coll_id_result: list[dict[str, Any]]) -> dict[str, Any]:
@@ -65,7 +73,7 @@ class MysqlMetadataExtractor:
         params = {"doc_id": doc_id, "max_item_ids": MAX_ITEM_IDS}
 
         logger.info("MySQL query", ht_id=doc_id, query=query_item_in_large_coll, params=params)
-        return self.mysql_obj.query_mysql(query_item_in_large_coll, params=params)
+        return self._run_query(doc_id, query_item_in_large_coll, params=params)
 
     def add_rights_field(self, doc_id: str) -> list[dict[str, Any]]:
 
@@ -74,7 +82,7 @@ class MysqlMetadataExtractor:
         query = "SELECT * FROM rights_current WHERE namespace=:namespace AND id=:id"
         params = {"namespace": namespace, "id": _id}
         logger.info("MySQL query", ht_id=doc_id, query=query, params=params)
-        return self.mysql_obj.query_mysql(query, params=params)
+        return self._run_query(doc_id, query, params=params)
 
     def add_ht_heldby_field(self, doc_id: str) -> list[dict[str, Any]]:
         query = "SELECT member_id FROM holdings_htitem_htmember WHERE volume_id=:doc_id"
@@ -82,14 +90,14 @@ class MysqlMetadataExtractor:
 
         logger.info("MySQL query", ht_id=doc_id, query=query, params=params)
         # ht_heldby is a list of institutions
-        return self.mysql_obj.query_mysql(query, params=params)
+        return self._run_query(doc_id, query, params=params)
 
     def add_heldby_brlm_field(self, doc_id: str) -> list[dict[str, Any]]:
         query = "SELECT member_id FROM holdings_htitem_htmember WHERE volume_id=:doc_id AND access_count > 0"
         params = {"doc_id": doc_id}
 
         logger.info("MySQL query", ht_id=doc_id, query=query, params=params)
-        return self.mysql_obj.query_mysql(query, params=params)
+        return self._run_query(doc_id, query, params=params)
 
     def retrieve_mysql_data(self, doc_id: str) -> dict[str, Any]:
         entry: dict[str, Any] = {}
@@ -120,3 +128,33 @@ class MysqlMetadataExtractor:
         entry.update(create_coll_id_field(large_coll_id_result))
 
         return entry
+
+    def _run_query(
+        self, doc_id: str, query: str, params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Private method for talking to mariadb, retrying transient errors"""
+        result = []
+        for retry in range(DATABASE_MAX_RETRIES + 1):
+            try:
+                if retry > 0:
+                    # NOTE: this will probably need to be fine-tuned.
+                    # There are recommendations around tuning the base delay and number of retries
+                    # to the underlying exception data. (Too close to the bare metal
+                    # for this consumer class, probably.)
+                    # Delay is base_delay_ms x {2, 4, 8} plus jitter of 1-250ms
+                    # First retry: 501-750ms
+                    # Second retry: 1001-1250ms
+                    # Third retry: 2001-2250ms
+                    # Fourth retry: 4001-4250ms
+                    sleep_ms = (DATABASE_SLEEP_BASE_MS * 2**retry) + random.randint(
+                        1, DATABASE_SLEEP_MAX_JITTER_MS
+                    )
+                    logger.info(f"MySQL retry {retry}", ht_id=doc_id, query=query, params=params)
+                    time.sleep(sleep_ms / 1000)
+                result = self.mysql_obj.query_mysql(query, params=params)
+                # Success, we're done.
+                break
+            except sqlalchemy.exc.OperationalError, sqlalchemy.exc.TimeoutError:
+                if retry >= DATABASE_MAX_RETRIES:
+                    raise
+        return result
