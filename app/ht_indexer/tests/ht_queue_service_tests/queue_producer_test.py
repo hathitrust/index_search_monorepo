@@ -31,6 +31,7 @@ message = {"ht_id": "12345678", "ht_title": "Hello World", "ht_author": "John Do
 # Compute the message size as QueueProducer.publish_messages
 MESSAGE_SIZE = len(json.dumps(message).encode("utf-8"))
 
+
 class TestQueueProducer:
     """Test the QueueProducer class"""
 
@@ -320,8 +321,6 @@ class TestPublishWithFakeChannel:
     @pytest.mark.parametrize(
         ("pika_error", "expected_error"),
         [
-            # pytest.param(pika.exceptions.NackError([]), PublishRefusedError, id="nack"),
-            # pytest.param(pika.exceptions.UnroutableError([]), PublishUnroutableError, id="return"),
             pytest.param(
                 pika.exceptions.ChannelClosed(406, "PRECONDITION_FAILED"),
                 PublishConnectionError,

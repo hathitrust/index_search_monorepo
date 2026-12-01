@@ -3,7 +3,7 @@ import os
 import uuid
 from collections.abc import Callable, Generator
 from typing import Any, Protocol
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
@@ -11,10 +11,10 @@ from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
+from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import ht_env_config
 from pika.adapters.blocking_connection import BlockingChannel
-from ht_queue_service.queue_producer import QueueProducer
 
 current = os.path.dirname(__file__)
 
@@ -72,6 +72,15 @@ def make_queue_connection() -> Generator[Callable[[QueueTestSettings], QueueConn
     for connection in connections:
         connection.close()
 
+
+@pytest.fixture
+def fake_pika_connection() -> Generator[MagicMock]:
+    """Fake only pika.Connection: QueueConnection and QueueProducer run for real."""
+    with patch("pika.Connection") as pika_connection:
+        pika_connection.return_value.is_closed = False
+        yield pika_connection
+
+
 @pytest.fixture
 def make_producer(
     make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
@@ -84,6 +93,7 @@ def make_producer(
         return producer
 
     return make
+
 
 @pytest.fixture
 def get_retriever_service_solr_parameters() -> dict[str, Any]:
