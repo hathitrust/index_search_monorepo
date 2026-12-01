@@ -1,7 +1,7 @@
 import json
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import Mock, patch
-from collections.abc import Callable
 
 import pytest
 from conftest import QueueTestSettings, close_channel_and_connection

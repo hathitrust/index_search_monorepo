@@ -2,6 +2,7 @@ import argparse
 import sys
 
 from ht_queue_service.queue_connection import QueueConnection
+
 # root imports
 from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
