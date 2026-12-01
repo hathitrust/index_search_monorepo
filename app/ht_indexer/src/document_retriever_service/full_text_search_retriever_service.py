@@ -115,13 +115,9 @@ class FullTextSearchRetrieverQueueService:
         solr_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
     ):
 
-        self.solr_conn_params = solr_conn_params
-
-        # TODO solr_host -> solr_url ?
-        self.solr_host = solr_conn_params.url
-
+        # TODO provide HtSolrConnection at constructor time?
+        self.solr_retriever = HTSolrAPI(solr_conn_params, read_timeout=solr_timeout)
         self.solr_retriever_query_params = solr_retriever_query_params
-        self.solr_timeout = solr_timeout
 
         # Queue configuration
         self.queue_settings = queue_settings
@@ -205,15 +201,14 @@ class FullTextSearchRetrieverQueueService:
 
         return PublishCounts(published=published, failed=failed)
 
-    def retrieve_documents_from_solr(
-        self, solr_query: str, solr_retriever: HTSolrAPI
-    ) -> requests.Response:
+    def retrieve_documents_from_solr(self, solr_query: str) -> requests.Response:
         """Function to retrieve documents from Solr
         :param solr_query:
-        :param solr_retriever: HTSolrAPI object
         :return: response from Solr
         """
 
+        # TODO validate this at constructor time or via type check? Is allowing
+        # None necessary?
         if self.solr_retriever_query_params is None:
             raise RuntimeError("solr_retriever_query_params is required")
 
@@ -221,7 +216,9 @@ class FullTextSearchRetrieverQueueService:
 
         chunk_solr_params["fq"] = solr_query
 
-        response = solr_retriever.send_solr_request(endpoint="query", solr_params=chunk_solr_params)
+        response = self.solr_retriever.send_solr_request(
+            endpoint="query", solr_params=chunk_solr_params
+        )
         if response.status_code != 200:
             logger.error(f"Error {response.status_code} in query: {solr_query}")
             raise requests.exceptions.RequestException(
@@ -321,13 +318,9 @@ class FullTextSearchRetrieverQueueService:
 
         if self.queue_settings is None:
             raise RuntimeError("queue_settings is required")
-        if self.solr_host is None:
-            raise RuntimeError("solr_host is required")
 
         # Create a connection to the queue to produce messages
         queue_producer = FullTextSearchRetrieverQueueService.get_queue_producer(self.queue_settings)
-
-        solr_retriever = HTSolrAPI(self.solr_conn_params, read_timeout=self.solr_timeout)
 
         counts = PublishCounts()
         processed = 0
@@ -344,7 +337,7 @@ class FullTextSearchRetrieverQueueService:
 
             # Retrieve the documents from Solr
             try:
-                response = self.retrieve_documents_from_solr(query, solr_retriever)
+                response = self.retrieve_documents_from_solr(query)
             except requests.exceptions.RequestException as e:
                 raise SolrRetrievalError(
                     f"Solr request failed after {processed} of {len(initial_documents)} ids: {e}",

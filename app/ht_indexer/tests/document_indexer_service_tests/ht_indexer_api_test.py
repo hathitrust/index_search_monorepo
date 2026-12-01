@@ -14,12 +14,12 @@ from ht_utils.ht_env_config import SolrConnectionParameters
 
 @pytest.fixture
 def get_solr_api() -> HTSolrAPI:
-    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-x/"))
+    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-x"))
 
 
 @pytest.fixture
 def get_fake_solr_api() -> HTSolrAPI:
-    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-not_exist/"))
+    return HTSolrAPI(SolrConnectionParameters(url="http://solr-lss-dev:8983/solr/core-not_exist"))
 
 
 class TestHTSolrAPI:

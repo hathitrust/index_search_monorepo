@@ -15,8 +15,11 @@ class HtSolrParameters(BaseSettings):
     def remove_empty(value: str | None) -> str | None:
         return value if value else None
 
-    # TODO ensure url ends in trailing / exactly (not #/)
-    url: str = Field(min_length=1)
+    @staticmethod
+    def remove_slash(value: str) -> str:
+        return value.rstrip("/")
+
+    url: Annotated[str, AfterValidator(remove_slash)] = Field(min_length=1)
     username: Annotated[str | None, AfterValidator(remove_empty)] = None
     password: Annotated[SecretStr | None, AfterValidator(remove_empty)] = None
     # Seconds to wait for Solr to accept the connection.
@@ -58,14 +61,15 @@ class HtSolrConnection:
         """
         POST a request to Solr and return the response.
 
-        :param endpoint The path to request in solr, for example update/json/docs
+        :param endpoint The path to request in solr, for example /update/json/docs
         :param data The data to post - must be JSON
         :param params A dictionary of additional parameters to send
         :raises requests.exceptions.RequestException: If a request fails (connection, timeout)
         """
-        breakpoint()
+
         response = requests.post(
-            self.url + endpoint.lstrip("/"),
+            # endpoint may or may not start with '/'
+            self.url + "/" + endpoint.lstrip("/"),
             params=params,
             auth=self.auth,
             timeout=self.timeout,
