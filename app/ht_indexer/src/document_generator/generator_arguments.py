@@ -2,6 +2,7 @@ import argparse
 import sys
 
 # root imports
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
@@ -69,6 +70,9 @@ class GeneratorServiceArguments:
 
         self.tgt_local: bool = self.args.tgt_local
         self.tgt_queue_producer: QueueProducer | None = None
+        # Shared by the consumer and the producer. None with --tgt_local: there is no producer,
+        # so the consumer opens its own connection
+        self.queue_connection: QueueConnection | None = None
 
         # MySql connection
         # TODO: Create the db connection pool when required by document_generator_service instead of here to shorten the
@@ -76,8 +80,11 @@ class GeneratorServiceArguments:
         self.db_conn = self.get_db_conn()
 
         if not self.tgt_local:
+            self.queue_connection = GeneratorServiceArguments._make_connection(
+                self.src_queue_settings, self.tgt_queue_settings
+            )
             self.tgt_queue_producer = GeneratorServiceArguments._make_producer(
-                self.tgt_queue_settings
+                self.tgt_queue_settings, self.queue_connection
             )
 
         # Local output options
@@ -97,9 +104,36 @@ class GeneratorServiceArguments:
         return self.db_conn
 
     @staticmethod
-    def _make_producer(queue_settings: QueueSettings) -> QueueProducer:
+    def _make_connection(
+        src_queue_settings: QueueSettings, tgt_queue_settings: QueueSettings
+    ) -> QueueConnection:
+        """Open the one connection used for both queues, or exit if they cannot share it."""
+        different = [
+            name
+            for name in ("host", "username", "password", "heartbeat")
+            if getattr(src_queue_settings, name) != getattr(tgt_queue_settings, name)
+        ]
+        if different:
+            # Names only: the values include the password
+            logger.error(
+                "Source and target queues share one connection, so their settings must match",
+                different_settings=different,
+            )
+            sys.exit(1)
         try:
-            return QueueProducer(queue_settings)
+            return QueueConnection(src_queue_settings)
+        except Exception as e:
+            logger.error(
+                f"Queue connection required: {get_general_error_message('DocumentGeneratorService', e)}"
+            )
+            sys.exit(1)
+
+    @staticmethod
+    def _make_producer(
+        queue_settings: QueueSettings, queue_connection: QueueConnection
+    ) -> QueueProducer:
+        try:
+            return QueueProducer(queue_settings, queue_connection)
         except Exception as e:
             logger.error(
                 f"Queue connection required: {get_general_error_message('DocumentGeneratorService', e)}"

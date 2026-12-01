@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ht_document.ht_document import HtDocument
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_producer import (
     PublishConnectionError,
@@ -31,6 +32,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         tgt_queue_producer: QueueProducer | None,
         document_repository: str = "pairtree",
         tgt_local: bool = False,
+        queue_connection: QueueConnection | None = None,
     ):
         """
         This class is responsible to retrieve from the queue a message with metadata at item level and generate
@@ -42,9 +44,10 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         :param tgt_local: Indicates if the document will be published in a queue or locally
         :param document_repository: Parameter to know if the plain text of the items is in the local or remote
         repository
+        :param queue_connection: Connection shared with tgt_queue_producer. A new one is opened if not given.
         """
 
-        super().__init__(src_queue_settings)
+        super().__init__(src_queue_settings, queue_connection)
 
         # Instantiate the document generator object
         self.document_generator = FullTextDocumentGenerator(db_conn)
@@ -171,6 +174,7 @@ def main() -> None:
         init_args_obj.tgt_queue_producer,
         init_args_obj.document_repository,
         tgt_local=init_args_obj.tgt_local,
+        queue_connection=init_args_obj.queue_connection,
     )
     if not document_generator_service.start_consuming():
         # The error was already logged by start_consuming; exit non-zero so the orchestrator restarts us
