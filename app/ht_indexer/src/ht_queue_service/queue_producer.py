@@ -9,6 +9,7 @@ from ht_utils.ht_utils import get_queue_message_id
 from pika.adapters.blocking_connection import BlockingChannel
 
 from ht_queue_service.channel_creator import ChannelCreator
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_settings import QueueSettings
 
@@ -65,12 +66,15 @@ class QueueProducer:
           Oversized messages raise `MessageTooLargeError` before any publish attempt.
     """
 
-    def __init__(self, queue_settings: QueueSettings) -> None:
+    def __init__(
+        self, queue_settings: QueueSettings, queue_connection: QueueConnection | None = None
+    ) -> None:
         """
         Initialize the producer and ensure the queue infrastructure is ready.
 
         :param queue_settings: queue configuration object containing queue_name, exchange_name,
         exchange_type, durable, routing_key, and queue_arguments.
+        :param queue_connection: an open connection to share. A new one is opened if not given.
 
         Behaviour:
         - Build a ChannelCreator and opens an initial channel for the main thread.
@@ -85,7 +89,7 @@ class QueueProducer:
 
         try:
             # Object to create channels
-            self.channel_creator = ChannelCreator(queue_settings)  # Factory to create channels
+            self.channel_creator = ChannelCreator(queue_settings, queue_connection)
             self.channel: BlockingChannel | None = self._open_channel()
 
             # Thread-local storage for channels (for multi-threading support)
