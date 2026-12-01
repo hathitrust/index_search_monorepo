@@ -18,6 +18,7 @@ logger = get_ht_logger(name=__name__)
 
 DELIVERY_MODE_PERSISTENT = 2  # Make message persistent
 PUBLISH_CONFIRM_TIMEOUT = 30.0  # seconds; no confirm in this time means the outcome is unknown
+CHANNEL_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a retired channel
 
 PublishOutcome = Literal["ack", "nack", "returned"]
 
@@ -43,6 +44,10 @@ class PublishConnectionError(PublishError):
     the caller should count the item as failed and exit so the orchestrator restarts the process."""
 
 
+class _UnknownOutcomeError(PublishConnectionError):
+    """No confirm arrived for a published message: the broker may or may not have it."""
+
+
 class _PublishChannel:
     """A channel plus its publisher-confirm state.
 
@@ -56,6 +61,7 @@ class _PublishChannel:
         self._lock = threading.Lock()  # callbacks and the caller touch the state below
         self._pending: Future[PublishOutcome] | None = None
         self._returned = False
+        self._retired = False
 
     def enable_confirms(self) -> None:
         # Return callback first: the blocking confirm_delivery() below runs on the same I/O loop, so a dead
@@ -73,6 +79,8 @@ class _PublishChannel:
         The future is an object that holds the result or an exception.
         """
         with self._lock:
+            if self._retired:
+                raise PublishConnectionError("Channel retired after an unknown publish outcome")
             self._returned = False
             self._pending = Future()
             return self._pending
@@ -87,7 +95,7 @@ class _PublishChannel:
     def _on_confirm(self, method_frame: Any) -> None:  # Any: pika frame type is untyped
         with self._lock:
             pending = self._pending
-            if pending is None or pending.done():
+            if self._retired or pending is None or pending.done():
                 return  # a confirmation nobody is waiting for
             # The Basic.Ack or Basic.Nack that follows a publish is proof the message reached the broker.
             if isinstance(method_frame.method, pika.spec.Basic.Nack):
@@ -105,9 +113,20 @@ class _PublishChannel:
             except TimeoutError:
                 # A dead connection fires no callback, so poll the channel instead of waiting out the timeout
                 if self.pika_channel.is_closed or time.monotonic() > deadline:
-                    raise PublishConnectionError(
+                    self.retire()
+                    raise _UnknownOutcomeError(
                         "No broker confirm: channel closed or timed out"
                     ) from None
+
+    def retire(self) -> None:
+        """Never use this channel again: a late confirm must not answer another publish."""
+        with self._lock:
+            self._retired = True
+        try:
+            # Outside the lock: close() runs queued callbacks, and they take the lock
+            self.pika_channel.close(timeout=CHANNEL_CLOSE_TIMEOUT)
+        except Exception as err:  # the connection may be gone; the channel is abandoned either way
+            logger.warning("Error closing a retired channel", error=str(err))
 
 
 class QueueProducer:
@@ -173,7 +192,7 @@ class QueueProducer:
                 # is_ready() leaves the channel closed when the queue is missing: open a new one
                 self.channel = self._open_channel()
                 self.queue_manager.set_up_queue(self.channel.pika_channel)
-        except pika.exceptions.AMQPError as err:
+        except (pika.exceptions.AMQPError, TimeoutError) as err:
             raise PublishConnectionError(f"Unable to set up the queue: {err}") from err
 
     def _open_channel(self) -> _PublishChannel:
@@ -216,9 +235,14 @@ class QueueProducer:
 
         # For other threads, use thread-local channels
         if not getattr(self._thread_local, "channel", None):
-            self._thread_local.channel = self._open_channel()
-            # Set up queue for this thread's channel
-            self.queue_manager.set_up_queue(self._thread_local.channel.pika_channel)
+            publish_channel = self._open_channel()
+            try:
+                # Set up queue for this thread's channel
+                self.queue_manager.set_up_queue(publish_channel.pika_channel)
+            except (pika.exceptions.AMQPError, TimeoutError) as err:
+                raise PublishConnectionError(f"Unable to set up the queue: {err}") from err
+            # Cached only once set up: after a failure the next publish starts with a new channel
+            self._thread_local.channel = publish_channel
 
         return cast(_PublishChannel | None, self._thread_local.channel)
 
@@ -271,7 +295,7 @@ class QueueProducer:
             raise MessageTooLargeError(
                 f"Message ht_id={ht_id} size {size} bytes exceeds max_message_size {limit} bytes; not published"
             )
-
+        publish_channel: _PublishChannel | None = None
         try:
             publish_channel = self._get_thread_channel()
             if publish_channel is None or publish_channel.pika_channel.is_closed:
@@ -293,13 +317,23 @@ class QueueProducer:
                 ),  # make a message persistent
                 mandatory=True,
             )
-            # Wait for the broker 0.5s to confirm the publish (ack/nack/returned) or raise on a lost connection.
+            # Block until the broker confirms; is_closed is checked every 0.5 s
             outcome = publish_channel.await_outcome(outcome_future)
+        except _UnknownOutcomeError as err:
+            self._discard_thread_channel()
+            logger.error(
+                "Publish outcome unknown, not retried",
+                ht_id=ht_id,
+                error=str(err),
+            )
+            raise
         except PublishConnectionError as err:
             self._discard_thread_channel()
             logger.error("Connection lost, message not published", ht_id=ht_id, error=str(err))
             raise
         except pika.exceptions.AMQPError as err:
+            if publish_channel is not None:
+                publish_channel.retire()
             self._discard_thread_channel()
             # ChannelClosed, ConnectionClosed, StreamLostError, ChannelWrongStateError, ...
             logger.error(

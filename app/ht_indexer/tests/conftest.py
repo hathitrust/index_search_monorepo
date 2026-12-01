@@ -14,6 +14,7 @@ from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import ht_env_config
 from pika.adapters.blocking_connection import BlockingChannel
+from ht_queue_service.queue_producer import QueueProducer
 
 current = os.path.dirname(__file__)
 
@@ -71,6 +72,18 @@ def make_queue_connection() -> Generator[Callable[[QueueTestSettings], QueueConn
     for connection in connections:
         connection.close()
 
+@pytest.fixture
+def make_producer(
+    make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
+) -> Callable[..., QueueProducer]:
+    def make(**overrides: Any) -> QueueProducer:  # Any: forwards arbitrary QueueParams overrides
+        settings = QueueTestSettings(**overrides)
+        connection = make_queue_connection(settings)
+        producer = QueueProducer(settings, queue_connection=connection)
+        producer.channel.pika_channel.queue_purge(producer.queue_manager.queue_name)
+        return producer
+
+    return make
 
 @pytest.fixture
 def get_retriever_service_solr_parameters() -> dict[str, Any]:

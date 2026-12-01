@@ -1,39 +1,23 @@
-from conftest import QueueTestSettings
-from ht_queue_service.channel_creator import ChannelCreator
-from ht_queue_service.queue_manager import QueueManager
-from ht_utils.ht_logger import get_ht_logger
+from collections.abc import Callable
 
-logger = get_ht_logger(name=__name__)
+import pytest
+from conftest import QueueTestSettings
+from ht_queue_service.queue_connection import QueueConnection
+from ht_queue_service.queue_manager import QueueManager
 
 
 class TestQueueManager:
-    """Test the QueueProducer class"""
+    """Test the QueueManager class"""
 
-    def test_queue_does_not_exist(
-        self,
+    @pytest.mark.integration
+    def test_is_ready_missing_queue_returns_false(
+        self, make_queue_connection: Callable[[QueueTestSettings], QueueConnection]
     ) -> None:
-        """Test that the queue does not exist before publishing messages.
-        : return: None
-        """
-
-        queue_name = "test_queue_does_not_exist"
-
-        settings = QueueTestSettings(queue_name=queue_name)
-
-        queue_manager = QueueManager(settings)
-
-        channel_creator = ChannelCreator(settings)
-        # Creating a channel
-        channel = channel_creator.get_channel()
-
-        logger.info(
-            f"Test will fail if the queue {queue_name} does not exist before publishing messages"
-        )
-
-        result = queue_manager.is_ready(channel)
-        assert result is False
-
+        settings = QueueTestSettings(queue_name="test_queue_does_not_exist")
+        channel = make_queue_connection(settings).channel()
         assert channel is not None
-        assert channel.is_closed
-        assert channel_creator.connection.queue_connection is not None
-        channel_creator.connection.queue_connection.close()
+
+        result = QueueManager(settings).is_ready(channel)
+
+        assert result is False
+        assert channel.is_closed  # the broker closes the channel after a failed passive declare

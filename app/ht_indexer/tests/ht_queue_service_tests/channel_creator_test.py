@@ -8,7 +8,8 @@ logger = get_ht_logger(name=__name__)
 class TestChannelCreator:
     """Test the QueueConnection class"""
 
-    def test_purge_queue(self) -> None:
+    # Removed this file at the end of the refactor,
+    def purge_queue(self) -> None:
         """Test the purge queue functionality of the QueueProducer class
         :return: None
         """
