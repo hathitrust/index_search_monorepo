@@ -57,8 +57,6 @@ class HTSearcher:
                 else solr_conn_params.password.get_secret_value(),
             )
         )
-        # TODO HTTP request string and JSON object. We should transform the query string into a JSON object
-        self.headers = {"Content-type": "application/json"}
 
     def send_query(self, params: dict[str, Any]) -> requests.Response:
         return self.connection.query_stream(params)
