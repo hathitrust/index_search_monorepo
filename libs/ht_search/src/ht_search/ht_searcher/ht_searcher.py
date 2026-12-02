@@ -5,7 +5,7 @@ from typing import Any, cast
 import requests
 from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HtSolrConnection, HtSolrParameters
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 
 from ht_search.config_search import add_shards
 from ht_search.ht_query.ht_query import HTSearchQuery
@@ -48,8 +48,8 @@ class HTSearcher:
         self.environment = environment  # Not sure if we need it right now
         self.query_maker = ht_search_query
 
-        self.connection = HtSolrConnection(
-            HtSolrParameters(
+        self.connection = HTSolrConnection(
+            HTSolrParameters(
                 url=solr_conn_params.url,
                 username=solr_conn_params.username,
                 password=None

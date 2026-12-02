@@ -11,7 +11,7 @@ from ht_utils.ht_utils import get_general_error_message
 logger = get_ht_logger(name=__name__)
 
 
-class HtMysql:
+class HTMysql:
     _engine: Engine | None = None  # Class variable to store the SQLAlchemy engine
     _lock = threading.Lock()  # Lock for thread-safe engine creation
     _engine_config: tuple[str, str, str, str, int] | None = None  # Configuration of the engine
@@ -27,8 +27,8 @@ class HtMysql:
         # TODO: Consider adding more parameters like pool_timeout, pool_recycle, max_overflow to manage them
         # from Kubernetes config or environment variables
         # TODO: Check if we need to handle disconnects and retries here or SQLAlchemy handles is enough
-        with HtMysql._lock:
-            if HtMysql._engine is None:
+        with HTMysql._lock:
+            if HTMysql._engine is None:
                 url = f"mysql+mysqlconnector://{user}:{password}@{host}/{database}"
                 # This set up will automatically reconnect if the connection is lost
                 engine = create_engine(
@@ -46,16 +46,16 @@ class HtMysql:
                         f"Unable to connect to MySQL: {get_general_error_message('DatabaseConnection', e)}"
                     )
                     raise
-                HtMysql._engine = engine
-                HtMysql._engine_config = config
+                HTMysql._engine = engine
+                HTMysql._engine_config = config
                 logger.info(f"SQLAlchemy engine created with pool size {pool_size}")
-            elif HtMysql._engine_config != config:
+            elif HTMysql._engine_config != config:
                 raise RuntimeError("Engine already created with different configuration.")
 
     @classmethod
     def _get_engine(cls) -> Engine:
         if cls._engine is None:
-            raise RuntimeError("HtMysql engine not initialized")
+            raise RuntimeError("HTMysql engine not initialized")
         return cls._engine
 
     def query_mysql(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -82,7 +82,7 @@ class HtMysql:
             raise
 
 
-def get_mysql_conn(pool_size: int = 1) -> HtMysql:
+def get_mysql_conn(pool_size: int = 1) -> HTMysql:
     """Connection info must be provided as environment variables:
 
     MYSQL_HT_RO_HOST
@@ -91,13 +91,13 @@ def get_mysql_conn(pool_size: int = 1) -> HtMysql:
     MYSQL_HT_RO_DATABASE
 
     :param pool_size: Number of connections in the pool
-    :return: HtMysql instance
+    :return: HTMysql instance
     """
     config = ht_env_config.mysql_ht_ro
 
     logger.info(f"Connecting to MySql_Host: {config.host} database: {config.database}")
 
-    ht_mysql = HtMysql(
+    ht_mysql = HTMysql(
         config.host,
         config.username,
         config.password.get_secret_value(),

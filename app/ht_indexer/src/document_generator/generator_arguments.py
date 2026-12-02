@@ -6,7 +6,7 @@ from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_mysql import HtMysql, get_mysql_conn
+from ht_utils.ht_mysql import HTMysql, get_mysql_conn
 
 # utils
 from ht_utils.ht_utils import get_general_error_message
@@ -91,7 +91,7 @@ class GeneratorServiceArguments:
         self.document_repository: str = self.args.document_repository
         self.document_local_path: str | None = self.args.document_local_path
 
-    def get_db_conn(self, pool_size: int = 1) -> HtMysql:
+    def get_db_conn(self, pool_size: int = 1) -> HTMysql:
         """Create (once) and return a MySQL connection."""
         try:
             self.db_conn = get_mysql_conn(pool_size=pool_size)
