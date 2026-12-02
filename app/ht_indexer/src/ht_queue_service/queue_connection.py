@@ -22,7 +22,7 @@ logger = get_ht_logger(name=__name__)
 # The maximum number of document_generator messages in the queue is 46,080 MB / 1.8 MB = 25,600 messages
 # The maximum number of document_retriever messages in the queue is 46,080 MB / 0.16 MB = 288,000 messages
 
-# To set the maximum number of messages in the retriever queue, I'll set it to 500,000 messages
+# To set the maximum number of messages in the retriever queue, I'll set it to 20000 messages
 MAX_DOCUMENT_IN_QUEUE = 200000  # 200000 is the maximum number of messages in the retriever queue
 
 
@@ -67,6 +67,9 @@ class QueueConnection:
             raise HTError(f"Could not connect to RabbitMQ at {self.host}.") from e
 
     def channel(self) -> Channel | None:
+        """Create a thread-safe channel to RabbitMQ.
+        Returns None if the connection is closed, and raises RuntimeError if channel creation fails.
+        """
         with self._channel_lock:
             connection = self.queue_connection
             if connection is None or connection.is_closed:

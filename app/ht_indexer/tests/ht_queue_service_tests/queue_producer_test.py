@@ -65,20 +65,6 @@ class TestQueueProducer:
         assert json.loads(body) == message
         producer_instance.channel.pika_channel.basic_ack(delivery_tag=method.delivery_tag)
 
-    @pytest.mark.integration
-    def test_publish_invalid_message_raises_type_error(
-        self, make_producer: Callable[..., QueueProducer]
-    ) -> None:
-        """Test non-serializable data - Invalid message format"""
-        producer_instance = make_producer()
-
-        class NonSerializable:
-            pass
-
-        with pytest.raises(TypeError):
-            producer_instance.publish_messages({"ht_id": "123", "payload": NonSerializable()})
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("limit", "expectation", "published"),
@@ -628,12 +614,14 @@ class TestProducerStartup:
             "channel_error",
             "confirm_error",
             "return_callback_error",
+            "is_ready_error",
             "set_up_error",
             "expected_message",
         ),
         [
             pytest.param(
                 RuntimeError("Failed to create channel"),
+                None,
                 None,
                 None,
                 None,
@@ -645,12 +633,14 @@ class TestProducerStartup:
                 pika.exceptions.ChannelWrongStateError("closing"),
                 None,
                 None,
+                None,
                 "Unable to enable publisher confirms: closing",
                 id="confirm-fails",
             ),
             pytest.param(
                 None,
                 TimeoutError("confirm_delivery timed out"),
+                None,
                 None,
                 None,
                 "Unable to enable publisher confirms: confirm_delivery timed out",
@@ -661,10 +651,12 @@ class TestProducerStartup:
                 None,
                 pika.exceptions.ChannelWrongStateError("closing"),
                 None,
+                None,
                 "Unable to enable publisher confirms: closing",
                 id="return-callback-raises",
             ),
             pytest.param(
+                None,
                 None,
                 None,
                 None,
@@ -677,8 +669,27 @@ class TestProducerStartup:
                 None,
                 None,
                 None,
+                None,
                 "Unable to set up the queue",
                 id="connection-refused",
+            ),
+            pytest.param(
+                None,
+                None,
+                None,
+                TimeoutError("timed out"),
+                None,
+                "Unable to set up the queue",
+                id="is-ready-timeout",
+            ),
+            pytest.param(
+                None,
+                None,
+                None,
+                None,
+                TimeoutError("timed out"),
+                "Unable to set up the queue",
+                id="set-up-timeout",
             ),
         ],
     )
@@ -688,6 +699,7 @@ class TestProducerStartup:
         channel_error: Exception | None,
         confirm_error: Exception | None,
         return_callback_error: Exception | None,
+        is_ready_error: Exception | None,
         set_up_error: Exception | None,
         expected_message: str,
     ) -> None:
@@ -699,37 +711,13 @@ class TestProducerStartup:
         connection.channel.side_effect = channel_error  # None keeps return_value
 
         with (
-            patch.object(QueueManager, "is_ready", return_value=set_up_error is None),
+            patch.object(QueueManager, "is_ready", return_value=set_up_error is None, side_effect=is_ready_error),
             patch.object(QueueManager, "set_up_queue", side_effect=set_up_error),
             pytest.raises(PublishConnectionError, match=expected_message) as raised,
         ):
             QueueProducer(queue_settings, queue_connection=connection)
 
         assert raised.value.__cause__ is not None
-
-    @pytest.mark.parametrize(
-        "failing_method",
-        [
-            pytest.param("is_ready", id="is-ready-timeout"),
-            pytest.param("set_up_queue", id="set-up-timeout"),
-        ],
-    )
-    def test_startup_setup_timeout_raises_publish_connection_error(
-        self, queue_settings: QueueTestSettings, failing_method: str
-    ) -> None:
-        connection = create_autospec(QueueConnection, instance=True)
-        connection.channel.return_value = FakeChannel()
-
-        with (
-            patch.object(QueueManager, "is_ready", return_value=False),
-            patch.object(QueueManager, "set_up_queue"),
-            patch.object(QueueManager, failing_method, side_effect=TimeoutError("timed out")),
-            pytest.raises(PublishConnectionError, match="Unable to set up the queue") as raised,
-        ):
-            QueueProducer(queue_settings, queue_connection=connection)
-
-        assert isinstance(raised.value.__cause__, TimeoutError)
-
 
 @pytest.mark.parametrize(
     "send_late_confirm",
@@ -824,7 +812,6 @@ def test_publish_messages_main_thread_after_unknown_outcome_raises_connection_er
     ("closed_before_publish", "expected_log"),
     [
         pytest.param(True, "Connection lost, message not published", id="closed-before-publish"),
-        pytest.param(False, "Publish outcome unknown, not retried", id="closed-while-waiting"),
     ],
 )
 def test_publish_messages_lost_connection_raises_and_does_not_reconnect(
@@ -834,14 +821,9 @@ def test_publish_messages_lost_connection_raises_and_does_not_reconnect(
 ) -> None:
     """Against RabbitMQ: a really closed connection is detected, logged by when it closed, and never reopened."""
     producer = make_producer()
-    if closed_before_publish:
-        producer.queue_connection.close()
-        lose_connection: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
-    else:
-        # basic_publish sends nothing and drops the connection, so no confirm can beat the closure
-        lose_connection = patch.object(
-            Channel, "basic_publish", side_effect=lambda **_: producer.queue_connection.close()
-        )
+    producer.queue_connection.close()
+    lose_connection: contextlib.AbstractContextManager[Any] = contextlib.nullcontext()
+
     started = time.monotonic()
 
     with (

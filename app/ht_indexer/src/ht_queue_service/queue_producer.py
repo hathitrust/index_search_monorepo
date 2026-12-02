@@ -19,7 +19,7 @@ logger = get_ht_logger(name=__name__)
 DELIVERY_MODE_PERSISTENT = 2  # Make message persistent
 PUBLISH_CONFIRM_TIMEOUT = 30.0  # seconds; no confirm in this time means the outcome is unknown
 CHANNEL_CLOSE_TIMEOUT = 5.0  # seconds to wait when closing a retired channel
-CLOSED_POLL_INTERVAL = 0.5  # seconds; keeps closure detection inside the 1 s the card requires
+CLOSED_POLL_INTERVAL = 0.5  # seconds; detects a closed channel within 1 s.
 
 PublishOutcome = Literal["ack", "nack", "returned"]
 
@@ -164,8 +164,8 @@ class QueueProducer:
         """
         Initialize the producer and ensure the queue infrastructure is ready.
 
-        :param queue_settings: queue configuration object containing queue_name, exchange_name,
-        exchange_type, durable, routing_key, and queue_arguments.
+        :param queue_settings: queue configuration object containing queue_name, main_exchange_name,
+        exchange_type, durable, and arguments.
         :param queue_connection: An open QueueConnection; the producer does not close it.
         :raises PublishConnectionError: when the channel, publisher confirms or the queue
             cannot be set up.
@@ -207,7 +207,9 @@ class QueueProducer:
     def _discard_thread_channel(self) -> None:
         """Forget this thread's channel after a failure, so the next publish opens a fresh one
         instead of failing forever on a closed channel. This is not a reconnect: if the
-        connection is gone, opening the channel raises PublishConnectionError."""
+        connection is gone, opening the channel raises PublishConnectionError.
+        This is applied to non-main threads only; the main thread's channel stays retired or closed.
+        """
         if threading.current_thread() is not threading.main_thread():
             self._thread_local.channel = None
 
@@ -247,7 +249,8 @@ class QueueProducer:
         :raises MessageTooLargeError: when the serialized body exceeds `max_message_size`.
         :raises PublishRefusedError: when the broker nacks the message.
         :raises PublishUnroutableError: when the broker returns the message (no binding).
-        :raises PublishConnectionError: when the connection or channel is lost.
+        :raises PublishConnectionError: when unknown outcome (timeout), retired channel, another publish in flight,
+            and failed channel or queue setup.
         """
 
         ht_id = get_queue_message_id(queue_message)

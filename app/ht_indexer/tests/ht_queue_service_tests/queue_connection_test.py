@@ -58,11 +58,10 @@ class TestQueueConnection:
     @pytest.mark.integration
     def test_channel_create_and_close_uses_connection(
         self,
-        queue_settings: QueueTestSettings,
         make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
     ) -> None:
         """A live connection can create and close a channel, then close cleanly."""
-        queue_connection = make_queue_connection(queue_settings)
+        queue_connection = make_queue_connection(QueueTestSettings())
         channel = queue_connection.channel()
 
         assert channel is not None
@@ -143,14 +142,10 @@ class TestQueueConnection:
     def test_connect_heartbeat_enabled_passes_nonzero_heartbeat(
         self,
         fake_pika_connection: MagicMock,
-        heartbeat: int,
     ) -> None:
-        """Checks that ConnectionParameters gets heartbeat > 0."""
+        """The configured heartbeat is passed to the connection."""
         heartbeat = 123
-        # This is expected to fail, we are mocking a critical component
-        try:
-            QueueConnection(QueueTestSettings(heartbeat=heartbeat))
-        except Exception:
-            pass
-        args, kwargs = fake_pika_connection.call_args
-        assert kwargs.get("heartbeat") == heartbeat
+        QueueConnection(QueueTestSettings(heartbeat=heartbeat))
+
+        parameters = fake_pika_connection.call_args.args[0]
+        assert parameters.heartbeat == heartbeat
