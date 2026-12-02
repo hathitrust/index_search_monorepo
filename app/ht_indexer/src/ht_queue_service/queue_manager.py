@@ -1,11 +1,15 @@
 import pika
 from ht_utils.ht_logger import get_ht_logger
 from pika.adapters.blocking_connection import BlockingChannel
+from pika.adapters.thread_safe_connection import Channel
 from pika.exceptions import ChannelClosedByBroker
 
 from ht_queue_service.queue_settings import QueueSettings
 
 logger = get_ht_logger(name=__name__)
+
+# Keep this until the consumer migrates off BlockingConnection
+QueueChannel = BlockingChannel | Channel
 
 
 class QueueManager:
@@ -46,7 +50,7 @@ class QueueManager:
         self.max_message_size = queue_settings.max_message_size
         self.dead_letter_queue_name = queue_settings.dlx_queue_name
 
-    def is_ready(self, channel: BlockingChannel | None = None) -> bool:
+    def is_ready(self, channel: QueueChannel | None = None) -> bool:
         """
         Check if a queue exists in RabbitMQ.
         :return: True if the queue exists, False otherwise.
@@ -66,7 +70,7 @@ class QueueManager:
             logger.warning(f"Queue {self.queue_name} not ready or misconfigured: {e}")
             return False
 
-    def set_up_queue(self, channel: BlockingChannel | None = None) -> None:
+    def set_up_queue(self, channel: QueueChannel | None = None) -> None:
         """
         Create the exchange, dead-letter exchange, and queue in RabbitMQ if they do not exist.
 
@@ -139,7 +143,7 @@ class QueueManager:
             f"and DLX {self.dlx_exchange}."
         )
 
-    def get_total_messages(self, channel: pika.adapters.blocking_connection.BlockingChannel) -> int:
+    def get_total_messages(self, channel: QueueChannel) -> int:
         """Get the total number of messages in the queue.
         :param channel: The RabbitMQ channel
         :return: The number of messages in the queue, or 0 if the queue does not exist or an error occurs.

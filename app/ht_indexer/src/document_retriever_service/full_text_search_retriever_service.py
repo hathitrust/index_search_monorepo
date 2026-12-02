@@ -11,6 +11,7 @@ from typing import Any
 import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
 from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, HTSolrAPI
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import SolrConnectionParameters
@@ -130,13 +131,16 @@ class FullTextSearchRetrieverQueueService:
     def get_queue_producer(queue_settings: QueueSettings) -> QueueProducer | None:
         """Establish a connection to the queue to publish the documents"""
 
+        queue_connection: QueueConnection | None = None
         try:
-            queue_producer = QueueProducer(queue_settings)
-            return queue_producer
+            queue_connection = QueueConnection(queue_settings)
+            return QueueProducer(queue_settings, queue_connection=queue_connection)
 
         except Exception as e:
+            if queue_connection is not None:
+                queue_connection.close()
             logger.error(
-                f"Environment variables required: "
+                f"Queue producer could not be created: "
                 f"{get_general_error_message('DocumentGeneratorService', e)}"
             )
             return None
@@ -333,63 +337,68 @@ class FullTextSearchRetrieverQueueService:
         # Create a connection to the queue to produce messages
         queue_producer = FullTextSearchRetrieverQueueService.get_queue_producer(self.queue_settings)
 
-        solr_retriever = HTSolrAPI(self.solr_conn_params, read_timeout=self.solr_timeout)
+        try:
+            solr_retriever = HTSolrAPI(self.solr_conn_params, read_timeout=self.solr_timeout)
 
-        counts = PublishCounts()
-        processed = 0
+            counts = PublishCounts()
+            processed = 0
 
-        # As we have a long list of ht_ids/ids, the recommendation is to split the list of documents into chunks
-        # and create query batch to avoid the Solr URI too long error.
-        # The chunk size is 200, because Solr will fail with the status code 414. The chunk size was determined
-        # by testing the Solr query with different values (e.g., 100-500 and with 200 ht_ids it worked.
+            # As we have a long list of ht_ids/ids, the recommendation is to split the list of documents into chunks
+            # and create query batch to avoid the Solr URI too long error.
+            # The chunk size is 200, because Solr will fail with the status code 414. The chunk size was determined
+            # by testing the Solr query with different values (e.g., 100-500 and with 200 ht_ids it worked.
 
-        # Create chunk of documents to process according to the Solr query batch size
-        for chunk in split_into_batches(initial_documents, SOLR_BATCH_SIZE):
-            # Build the query to retrieve the total of documents to process
-            query = make_solr_term_query(chunk, by_field)
+            # Create chunk of documents to process according to the Solr query batch size
+            for chunk in split_into_batches(initial_documents, SOLR_BATCH_SIZE):
+                # Build the query to retrieve the total of documents to process
+                query = make_solr_term_query(chunk, by_field)
 
-            # Retrieve the documents from Solr
-            try:
-                response = self.retrieve_documents_from_solr(query, solr_retriever)
-            except requests.exceptions.RequestException as e:
-                raise SolrRetrievalError(
-                    f"Solr request failed after {processed} of {len(initial_documents)} ids: {e}",
-                    counts,
-                    len(initial_documents) - processed,
-                ) from e
-            output = json.loads(response.content.decode("utf-8"))
+                # Retrieve the documents from Solr
+                try:
+                    response = self.retrieve_documents_from_solr(query, solr_retriever)
+                except requests.exceptions.RequestException as e:
+                    raise SolrRetrievalError(
+                        f"Solr request failed after {processed} of {len(initial_documents)} ids: {e}",
+                        counts,
+                        len(initial_documents) - processed,
+                    ) from e
+                output = json.loads(response.content.decode("utf-8"))
 
-            # Generate the metadata for the documents
-            start_time = time.time()
-            chunk_metadata = FullTextSearchRetrieverQueueService.generate_chunk_metadata(
-                chunk, output, by_field
-            )
-
-            # In record mode the chunk holds record ids, so it can't be compared with ht_ids
-            if by_field != "record":
-                not_found = FullTextSearchRetrieverQueueService.log_ht_ids_not_in_catalog(
-                    chunk, chunk_metadata.items, chunk_metadata.failed
+                # Generate the metadata for the documents
+                start_time = time.time()
+                chunk_metadata = FullTextSearchRetrieverQueueService.generate_chunk_metadata(
+                    chunk, output, by_field
                 )
-                counts += PublishCounts(not_found=len(not_found))
 
-            logger.info(f"Metadata generator: Total items = {len(chunk_metadata.items)}.")
-            logger.info(f"Metadata generator: Total time = {time.time() - start_time}")
+                # In record mode the chunk holds record ids, so it can't be compared with ht_ids
+                if by_field != "record":
+                    not_found = FullTextSearchRetrieverQueueService.log_ht_ids_not_in_catalog(
+                        chunk, chunk_metadata.items, chunk_metadata.failed
+                    )
+                    counts += PublishCounts(not_found=len(not_found))
 
-            # Publish the documents in the queue; metadata failures are recorded as failed
-            try:
-                counts += FullTextSearchRetrieverQueueService.publishing_documents(
-                    queue_producer, chunk_metadata.items, chunk_metadata.failed
-                )
-            except QueueConnectionLostError as e:
-                # Stop: no more Solr requests for chunks that cannot be published
-                after_chunk = len(initial_documents) - processed - len(chunk)
-                log_unpublished_ids(initial_documents[processed + len(chunk) :], by_field)
-                raise QueueConnectionLostError(
-                    str(e), counts + e.counts, e.unprocessed + after_chunk
-                ) from e.__cause__
-            processed += len(chunk)
+                logger.info(f"Metadata generator: Total items = {len(chunk_metadata.items)}.")
+                logger.info(f"Metadata generator: Total time = {time.time() - start_time}")
 
-        return counts
+                # Publish the documents in the queue; metadata failures are recorded as failed
+                try:
+                    counts += FullTextSearchRetrieverQueueService.publishing_documents(
+                        queue_producer, chunk_metadata.items, chunk_metadata.failed
+                    )
+                except QueueConnectionLostError as e:
+                    # Stop: no more Solr requests for chunks that cannot be published
+                    after_chunk = len(initial_documents) - processed - len(chunk)
+                    log_unpublished_ids(initial_documents[processed + len(chunk) :], by_field)
+                    raise QueueConnectionLostError(
+                        str(e), counts + e.counts, e.unprocessed + after_chunk
+                    ) from e.__cause__
+                processed += len(chunk)
+
+            return counts
+        finally:
+            # Ensure the connection is closed
+            if queue_producer is not None:
+                queue_producer.queue_connection.close()
 
 
 def run_retriever_service_threads(

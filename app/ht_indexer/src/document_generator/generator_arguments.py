@@ -1,6 +1,8 @@
 import argparse
 import sys
 
+from ht_queue_service.queue_connection import QueueConnection
+
 # root imports
 from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
@@ -99,7 +101,8 @@ class GeneratorServiceArguments:
     @staticmethod
     def _make_producer(queue_settings: QueueSettings) -> QueueProducer:
         try:
-            return QueueProducer(queue_settings)
+            queue_connection = QueueConnection(queue_settings)
+            return QueueProducer(queue_settings, queue_connection=queue_connection)
         except Exception as e:
             logger.error(
                 f"Queue connection required: {get_general_error_message('DocumentGeneratorService', e)}"

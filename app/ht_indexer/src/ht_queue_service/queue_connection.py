@@ -1,6 +1,9 @@
+import threading
+
 import pika
 from ht_utils.ht_errors import HTError
 from ht_utils.ht_logger import get_ht_logger
+from pika.adapters.thread_safe_connection import Channel, Connection
 from pika.exceptions import AMQPConnectionError, ProbableAuthenticationError
 
 from ht_queue_service.queue_settings import QueueSettings
@@ -19,7 +22,7 @@ logger = get_ht_logger(name=__name__)
 # The maximum number of document_generator messages in the queue is 46,080 MB / 1.8 MB = 25,600 messages
 # The maximum number of document_retriever messages in the queue is 46,080 MB / 0.16 MB = 288,000 messages
 
-# To set the maximum number of messages in the retriever queue, I'll set it to 500,000 messages
+# To set the maximum number of messages in the retriever queue, I'll set it to 20000 messages
 MAX_DOCUMENT_IN_QUEUE = 200000  # 200000 is the maximum number of messages in the retriever queue
 
 
@@ -33,12 +36,15 @@ class QueueConnection:
         )
         self.host = queue_settings.host
         self.heartbeat = queue_settings.heartbeat
-        self.queue_connection: pika.BlockingConnection | None = self._connect()
+        self.queue_connection: Connection | None = self._connect()
 
-    def _connect(self) -> pika.BlockingConnection:
+        # Thread-safe channel creation for multi-threaded environments
+        self._channel_lock = threading.Lock()
+
+    def _connect(self) -> Connection:
         """Establish a connection to the RabbitMQ server"""
         try:
-            return pika.BlockingConnection(
+            return Connection(
                 pika.ConnectionParameters(
                     host=self.host,
                     credentials=self.credentials,
@@ -59,6 +65,25 @@ class QueueConnection:
         except Exception as e:
             logger.error(f"Unexpected error while connecting to RabbitMQ: {e}")
             raise HTError(f"Could not connect to RabbitMQ at {self.host}.") from e
+
+    def channel(self) -> Channel | None:
+        """Create a thread-safe channel to RabbitMQ.
+        Returns None if the connection is closed, and raises RuntimeError if channel creation fails.
+        """
+        with self._channel_lock:
+            connection = self.queue_connection
+            if connection is None or connection.is_closed:
+                logger.error("RabbitMQ connection is not established or is closed.")
+                return None
+
+            try:
+                channel = connection.channel()
+            except Exception as error:
+                logger.error(f"Failed to create channel: {error}", exc_info=True)
+                raise RuntimeError(f"Failed to create channel: {error}") from error
+
+            logger.info("Channel created successfully.")
+            return channel
 
     def close(self) -> None:
         """Close the connection to the RabbitMQ server"""
