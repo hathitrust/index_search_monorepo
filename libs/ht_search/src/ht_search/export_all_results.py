@@ -5,11 +5,10 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
-import requests
 import yaml
 from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 from ht_utils.text_processor import first_value, list_values
-from requests.auth import HTTPBasicAuth
 
 from ht_search.config_files import config_files_path
 from ht_search.config_search import default_solr_params
@@ -120,38 +119,17 @@ class SolrExporter:
         # SolrExporter should be re-implemented following the design of ht_query/ht_query.py, ht_search/ht_search.py
         # We should create an exporter as part of this structure and we should create separate classes to manage the
         # Catalog and FullText Solr clusters.
-        self.solr_url = f"{solr_conn_params.url.rstrip('/')}/query"
+
         self.environment = env
-        self.headers = {"Content-Type": "application/json"}
-
-        # TODO move to SolrConnectionParams
-        self.auth: HTTPBasicAuth | None
-        if (
-            solr_conn_params.username is not None
-            and solr_conn_params.username
-            and solr_conn_params.password is not None
-            and solr_conn_params.password
-        ):
-            self.auth = HTTPBasicAuth(
-                solr_conn_params.username, solr_conn_params.password.get_secret_value()
+        self.connection = HTSolrConnection(
+            HTSolrParameters(
+                url=solr_conn_params.url,
+                username=solr_conn_params.username,
+                password=None
+                if solr_conn_params.password is None
+                else solr_conn_params.password.get_secret_value(),
             )
-        else:
-            self.auth = None
-
-    def send_query(self, params: dict[str, Any]) -> requests.Response:
-        """Send the query to Solr
-        :param params: dict, query parameters
-        :return: response
-        """
-
-        # Use stream=True to avoid loading all the data in memory at once (useful for large responses)
-        # In chunked transfer, the data stream is divided into a series of non-overlapping "chunks".
-
-        response = requests.post(
-            url=self.solr_url, params=params, headers=self.headers, stream=True, auth=self.auth
         )
-
-        return response
 
     def run_cursor_raw(
         self,
@@ -174,7 +152,7 @@ class SolrExporter:
             params["sort"] = "id asc"
 
         while last_cursor != current_cursor:
-            results = self.send_query(params)
+            results = self.connection.query_stream(params)
 
             output = json.loads(results.content)
             last_cursor = current_cursor
@@ -247,13 +225,6 @@ class SolrExporter:
         # in the q parameter appear in close proximity.
         formatted_boosts = ["^".join(map(str, field)) for field in query_fields]
         return " ".join(formatted_boosts)
-
-    def get_solr_status(self) -> requests.Response:
-        """Get the Solr status
-        :return: response
-        """
-        response = requests.get(self.solr_url, auth=self.auth)
-        return response
 
 
 if __name__ == "__main__":
