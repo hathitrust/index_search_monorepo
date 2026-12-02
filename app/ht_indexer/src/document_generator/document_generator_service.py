@@ -1,7 +1,9 @@
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from ht_document.ht_document import HtDocument
@@ -17,6 +19,7 @@ from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_mysql import HtMysql
 from ht_utils.ht_utils import get_error_message_by_document
+from pika.exceptions import AMQPError
 
 from .full_text_document_generator import FullTextDocumentGenerator
 from .generator_arguments import GeneratorServiceArguments
@@ -116,6 +119,17 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             raise RuntimeError("Unable to establish a RabbitMQ channel")
         self.reject_message(self.channel, delivery_tag)
 
+    def close(self) -> None:
+        """Close the consumer channel, the producer channel and then the connection they share."""
+        try:
+            if self.channel is not None and self.channel.is_open:
+                self.channel.close()
+        except AMQPError as err:  # the connection may already be gone
+            logger.warning("Error closing the consumer channel", error=str(err))
+        if self.tgt_queue_producer is not None:
+            self.tgt_queue_producer.close()
+        self.channel_creator.connection.close()
+
     def process_batch(self, batch: list[Any], delivery_tags: list[int]) -> bool:
         for message, tag in zip(batch, delivery_tags, strict=True):
             self.generate_document(message, tag)
@@ -164,6 +178,13 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             self.log_error_document_generator_service(e, message, delivery_tag)
 
 
+def exit_on_sigterm(signum: int, frame: FrameType | None) -> None:
+    """Turn SIGTERM (docker stop, Kubernetes) into a normal exit, so main() closes the RabbitMQ
+    channels and the connection. Python would otherwise end without running any cleanup."""
+    logger.info("SIGTERM received, shutting down")
+    raise SystemExit(0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     init_args_obj = GeneratorServiceArguments(parser)
@@ -176,7 +197,12 @@ def main() -> None:
         tgt_local=init_args_obj.tgt_local,
         queue_connection=init_args_obj.queue_connection,
     )
-    if not document_generator_service.start_consuming():
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    try:
+        consumed = document_generator_service.start_consuming()
+    finally:
+        document_generator_service.close()
+    if not consumed:
         # The error was already logged by start_consuming; exit non-zero so the orchestrator restarts us
         logger.error("[!] Exiting")
         sys.exit(1)
