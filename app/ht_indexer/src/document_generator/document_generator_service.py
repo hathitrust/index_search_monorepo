@@ -156,8 +156,9 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             raise
         except PublishError as e:
             # Broker nacked the message: an infrastructure failure, not the message's fault, so it
-            # is never dead-lettered. Put the source back on the queue, then wait so a nack that
-            # persists is not retried in a tight loop (ETT-2104).
+            # is never dead-lettered. Wait before putting the source back on the queue, so a nack
+            # that persists is not retried in a tight loop. The message stays unacked during the
+            # wait, so no other replica can pick it up and retry it sooner (ETT-2104).
             self.consecutive_refusals += 1
             delay = self.backoff_delay(self.consecutive_refusals)
             logger.error(
@@ -169,10 +170,10 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             )
             if self.channel is None:
                 raise RuntimeError("Unable to establish a RabbitMQ channel") from e
-            self.retry_message(self.channel, delivery_tag)
             # pika only answers heartbeats while doing I/O. This is safe because the longest wait
             # (BACKOFF_MAX_SECONDS) is far below the heartbeat in generator_config.yml (600s).
             time.sleep(delay)
+            self.retry_message(self.channel, delivery_tag)
         except Exception as e:
             self.log_error_document_generator_service(e, message, delivery_tag)
 
