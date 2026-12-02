@@ -75,8 +75,8 @@ def make_queue_connection() -> Generator[Callable[[QueueTestSettings], QueueConn
 
 @pytest.fixture
 def fake_pika_connection() -> Generator[MagicMock]:
-    """Fake only pika.Connection: QueueConnection and QueueProducer run for real."""
-    with patch("pika.Connection") as pika_connection:
+    """Fake the connection boundary: QueueConnection and QueueProducer run for real."""
+    with patch("ht_queue_service.queue_connection.Connection") as pika_connection:
         pika_connection.return_value.is_closed = False
         yield pika_connection
 

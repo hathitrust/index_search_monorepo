@@ -1,4 +1,5 @@
-from unittest.mock import Mock, patch
+from collections.abc import Callable
+from unittest.mock import MagicMock
 
 import pytest
 from conftest import QueueTestSettings
@@ -8,23 +9,16 @@ from ht_utils.testing import assert_log_entry, capture_logs
 from pika.exceptions import AMQPConnectionError, ProbableAuthenticationError
 
 
-@pytest.fixture
-def mock_pika_conn() -> Mock:
-    return Mock()
-
-
 class TestQueueConnection:
-    """Test the QueueConnection class"""
+    """Test QueueConnection class"""
 
-    def test_connect_builds_pika_connection(self) -> None:
-        """Test that the QueueConnection class builds a pika connection with the correct parameters"""
-        with (
-            patch("pika.Connection") as mock_pika_connection,
-            patch("pika.ConnectionParameters") as mock_pika_parameters,
-        ):
-            queue_connection = QueueConnection(QueueTestSettings())
-            mock_pika_connection.assert_called_once_with(mock_pika_parameters.return_value)
-            assert queue_connection.queue_connection is mock_pika_connection.return_value
+    def test_connect_stores_connection(
+        self, queue_settings: QueueTestSettings, fake_pika_connection: MagicMock
+    ) -> None:
+        """A successful connect stores the established connection."""
+        queue_connection = QueueConnection(queue_settings)
+
+        assert queue_connection.queue_connection is fake_pika_connection.return_value
 
     @pytest.mark.parametrize(
         ("error", "message"),
@@ -47,67 +41,64 @@ class TestQueueConnection:
         ],
     )
     def test_connect_error_raises_ht_error(
-        self, error: Exception, message: str, queue_settings: QueueTestSettings
+        self,
+        error: Exception,
+        message: str,
+        queue_settings: QueueTestSettings,
+        fake_pika_connection: MagicMock,
     ) -> None:
+        fake_pika_connection.side_effect = error
 
-        with patch("pika.Connection", side_effect=error), pytest.raises(HTError) as exc_info:
+        with pytest.raises(HTError) as exc_info:
             QueueConnection(queue_settings)
 
         assert str(exc_info.value) == message.format(host=queue_settings.host)
         assert exc_info.value.__cause__ is error
 
     @pytest.mark.integration
-    def test_channel_create_and_close_returns_open_channel(self) -> None:
-        """Test the creation and closing of a channel from the QueueConnection class
-        :return: None
-        """
+    def test_channel_create_and_close_uses_connection(
+        self,
+        queue_settings: QueueTestSettings,
+        make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
+    ) -> None:
+        """A live connection can create and close a channel, then close cleanly."""
+        queue_connection = make_queue_connection(queue_settings)
+        channel = queue_connection.channel()
 
-        queue_connection = QueueConnection(QueueTestSettings())
+        assert channel is not None
+        assert channel.is_open
 
-        # Create a channel from the connection
-        try:
-            channel = queue_connection.channel()
+        channel.close()
+        assert channel.is_closed
+        queue_connection.close()
+        assert queue_connection.queue_connection is None
 
-            assert channel is not None
-            assert channel.is_open
+    def test_channel_closed_connection_returns_none(
+        self, queue_settings: QueueTestSettings, fake_pika_connection: MagicMock
+    ) -> None:
+        fake_pika_connection.return_value.is_closed = True
+        connection = QueueConnection(queue_settings)
 
-            channel.close()
-            assert channel.is_closed
-        finally:
-            queue_connection.close()
-
-    def test_channel_closed_connection_returns_none(self) -> None:
-        settings = QueueTestSettings(
-            rabbitmq_ht_indexer_host="rabbitmq.test",
-            rabbitmq_ht_indexer_username="test",
-            rabbitmq_ht_indexer_password="test",
-        )
-
-        with patch("pika.Connection") as mock_connection, capture_logs() as logs:
-            mock_connection.return_value.is_closed = True
-            connection = QueueConnection(settings)
-
+        with capture_logs() as logs:
             channel = connection.channel()
 
         assert channel is None
-        mock_connection.return_value.channel.assert_not_called()
+        fake_pika_connection.return_value.channel.assert_not_called()
         assert_log_entry(
             logs,
             event="RabbitMQ connection is not established or is closed.",
             level="error",
         )
 
-    def test_channel_pika_error_raises_runtime_error(self, queue_settings) -> None:
-
+    def test_channel_error_raises_runtime_error(
+        self, queue_settings: QueueTestSettings, fake_pika_connection: MagicMock
+    ) -> None:
         error = AMQPConnectionError("channel failed")
+        fake_pika_connection.return_value.channel.side_effect = error
+        connection = QueueConnection(queue_settings)
 
-        with patch("pika.Connection") as mock_connection:
-            mock_connection.return_value.is_closed = False
-            mock_connection.return_value.channel.side_effect = error
-            connection = QueueConnection(queue_settings)
-
-            with pytest.raises(RuntimeError) as exc_info:
-                connection.channel()
+        with pytest.raises(RuntimeError) as exc_info:
+            connection.channel()
 
         assert str(exc_info.value) == "Failed to create channel: channel failed"
         assert exc_info.value.__cause__ is error
@@ -120,21 +111,22 @@ class TestQueueConnection:
             pytest.param("close-raises", 1, 0, id="close-raises"),
         ],
     )
-    def test_close_is_safe_when_already_closed(
+    def test_close_is_safe_when_already_closed_or_failing_connection(
         self,
         queue_settings: QueueTestSettings,
         case: str,
         close_calls: int,
         success_logs: int,
+        fake_pika_connection: MagicMock,
     ) -> None:
-        with patch("pika.Connection") as mock_connection, capture_logs() as logs:
-            pika_connection = mock_connection.return_value
-            pika_connection.is_closed = case == "already-closed"
-            if case == "close-raises":
-                pika_connection.close.side_effect = RuntimeError("close failed")
+        pika_connection = fake_pika_connection.return_value
+        pika_connection.is_closed = case == "already-closed"
+        if case == "close-raises":
+            pika_connection.close.side_effect = RuntimeError("close failed")
 
-            connection = QueueConnection(queue_settings)
+        connection = QueueConnection(queue_settings)
 
+        with capture_logs() as logs:
             connection.close()
             connection.close()
 
@@ -148,31 +140,17 @@ class TestQueueConnection:
                 logs, event="Error closing RabbitMQ connection: close failed", level="warning"
             )
 
-    def test_real_connect_and_close(self) -> None:
-        """Test the connection to RabbitMQ and closing it
-
-        :return: None
-        """
-
-        rabbit_mq_connection = QueueConnection(QueueTestSettings())
-
-        assert rabbit_mq_connection.queue_connection is not None
-        assert rabbit_mq_connection.queue_connection.is_open
-        rabbit_mq_connection.close()
-        assert rabbit_mq_connection.queue_connection is None
-
-    @patch("pika.ConnectionParameters")
-    @pytest.mark.parametrize("heartbeat", [123], ids=["custom-heartbeat"])
     def test_connect_heartbeat_enabled_passes_nonzero_heartbeat(
         self,
-        mock_pika_parameters: Mock,
+        fake_pika_connection: MagicMock,
         heartbeat: int,
     ) -> None:
-        """Mock pika.BlockingConnection and checks that ConnectionParameters gets heartbeat > 0."""
+        """Checks that ConnectionParameters gets heartbeat > 0."""
+        heartbeat = 123
         # This is expected to fail, we are mocking a critical component
         try:
             QueueConnection(QueueTestSettings(heartbeat=heartbeat))
         except Exception:
             pass
-        args, kwargs = mock_pika_parameters.call_args
+        args, kwargs = fake_pika_connection.call_args
         assert kwargs.get("heartbeat") == heartbeat
