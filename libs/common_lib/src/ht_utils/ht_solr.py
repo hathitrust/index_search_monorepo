@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 
 import requests
 from pydantic import AfterValidator, Field, PositiveFloat, SecretStr
@@ -76,5 +76,21 @@ class HtSolrConnection:
             data=data,
             headers={"Content-type": "application/json"},
         )
+        response.raise_for_status()
+        return response
+
+    def query_stream(self, params: dict[str, Any]) -> requests.Response:
+        """
+        POST a query to solr and stream the results
+        """
+        response = requests.post(
+            self.url + "/query",
+            params=params,
+            auth=self.auth,
+            timeout=self.timeout,
+            headers={"Content-type": "application/json"},
+            stream=True,
+        )
+
         response.raise_for_status()
         return response

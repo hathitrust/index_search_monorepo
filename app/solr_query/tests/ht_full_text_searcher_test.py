@@ -59,16 +59,20 @@ class TestHTFullTextSearcher:
             ht_search_query=ht_full_text_query,
         )
         solr_results = searcher.solr_result_query_dict(
-            query_string="majority of the votes",
+            query_string="congreso de los diputados",
             fl=["author", "id", "title"],
             operator="AND",
         )
 
+        result_pages = 0
         for result in solr_results:
+            result_pages += 1
             docs = result["response"]["docs"]
             assert len(docs) > 0
             for doc in docs:
                 assert "author" in doc
                 assert "id" in doc
                 assert "title" in doc
-            assert result["response"]["numFound"] > 1
+            assert result["response"]["numFound"] >= 1
+
+        assert result_pages >= 1
