@@ -3,7 +3,7 @@ import threading
 import pika
 from ht_utils.ht_errors import HTError
 from ht_utils.ht_logger import get_ht_logger
-from pika.adapters.thread_safe_connection import Channel
+from pika.adapters.thread_safe_connection import Channel, Connection
 from pika.exceptions import AMQPConnectionError, ProbableAuthenticationError
 
 from ht_queue_service.queue_settings import QueueSettings
@@ -36,22 +36,22 @@ class QueueConnection:
         )
         self.host = queue_settings.host
         self.heartbeat = queue_settings.heartbeat
-        self.queue_connection: pika.Connection | None = self._connect()
+        self.queue_connection: Connection | None = self._connect()
 
         # Thread-safe channel creation for multi-threaded environments
         self._channel_lock = threading.Lock()
 
-    def _connect(self) -> pika.Connection:
+    def _connect(self) -> Connection:
         """Establish a connection to the RabbitMQ server"""
         try:
-            return pika.Connection(
+            return Connection(
                 pika.ConnectionParameters(
                     host=self.host,
                     credentials=self.credentials,
                     heartbeat=self.heartbeat,
                     # pika-stubs 0.1.3 types this as numbers.Real, which mypy never matches to int/float;
                     # pika accepts a number of seconds
-                    blocked_connection_timeout=300,
+                    blocked_connection_timeout=300,  # type: ignore[arg-type]
                 )
             )
         # pika.exceptions.AMQPConnectionError - Catch all the issue related to the AMQP
