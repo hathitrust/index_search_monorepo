@@ -1,5 +1,5 @@
 import pytest
-from ht_document.ht_document import HtDocument
+from ht_document.ht_document import HTDocument
 from ht_utils.ht_env_config import ht_env_config
 from pypairtree import pairtree
 
@@ -20,12 +20,12 @@ def test_get_document_pairtree_path() -> None:
 
 
 def test_get_namespace() -> None:
-    namespace = HtDocument.get_namespace("uc2.ark:/13960/t4mk66f1d")
+    namespace = HTDocument.get_namespace("uc2.ark:/13960/t4mk66f1d")
     assert namespace == "uc2"
 
 
 def test_get_object_id() -> None:
-    object_id = HtDocument.get_object_id("uc2.ark:/13960/t4mk66f1d")
+    object_id = HTDocument.get_object_id("uc2.ark:/13960/t4mk66f1d")
     assert object_id == "ark:/13960/t4mk66f1d"
 
 
@@ -33,14 +33,14 @@ def test_colon_name_pattern(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test the pattern with a colon in the name
     Check if the namespace, object id and pairtree path are correctly extracted
     """
-    namespace = HtDocument.get_namespace("coo1.ark:/13960/t57d3f780")
+    namespace = HTDocument.get_namespace("coo1.ark:/13960/t57d3f780")
     assert namespace == "coo1"
 
-    obj_id = HtDocument.get_object_id("coo1.ark:/13960/t57d3f780")
+    obj_id = HTDocument.get_object_id("coo1.ark:/13960/t57d3f780")
     assert obj_id == "ark:/13960/t57d3f780"
 
     monkeypatch.setattr(ht_env_config, "sdr_dir", "/sdr1/obj")
-    ht_doc = HtDocument(document_id="coo1.ark:/13960/t57d3f780", document_repository="pairtree")
+    ht_doc = HTDocument(document_id="coo1.ark:/13960/t57d3f780", document_repository="pairtree")
 
     doc_path = ht_doc.get_document_pairtree_path()
     assert doc_path == r"/ar/k+/=1/39/60/=t/57/d3/f7/80/ark+=13960=t57d3f780/ark+=13960=t57d3f780"
@@ -57,10 +57,10 @@ def test_colon_name_pattern(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_document_several_points() -> None:
     document_id = "miun.adh1541.0001.001"
 
-    namespace = HtDocument.get_namespace(document_id)
+    namespace = HTDocument.get_namespace(document_id)
     assert namespace == "miun"
 
-    obj_id = HtDocument.get_object_id(document_id)
+    obj_id = HTDocument.get_object_id(document_id)
     assert obj_id == "adh1541.0001.001"
 
 
@@ -70,7 +70,7 @@ def test_document_id_without_a_dot_returns_empty_object_id() -> None:
     # dot-less id like "miun" just produces an empty object id instead of raising. Whether that's
     # the right behavior for a malformed document_id (vs. failing loudly) is an open question,
     # flagged for follow-up rather than decided here.
-    assert HtDocument.get_object_id("miun") == ""
+    assert HTDocument.get_object_id("miun") == ""
 
 
 def test_pairpath_document_several_points() -> None:
@@ -79,7 +79,7 @@ def test_pairpath_document_several_points() -> None:
 
 def test_document_filesystem_folder() -> None:
     # TODO: USE a data_sample folder to  check the source_path
-    ht_doc = HtDocument(document_id="mb.39015078560292_test")
+    ht_doc = HTDocument(document_id="mb.39015078560292_test")
 
     assert ht_doc.obj_id == "39015078560292_test"
     assert ht_doc.target_path == "/tmp/39015078560292_test"

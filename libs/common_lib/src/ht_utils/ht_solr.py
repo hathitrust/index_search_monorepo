@@ -10,7 +10,7 @@ from ht_utils.ht_logger import get_ht_logger
 logger = get_ht_logger(name=__name__)
 
 
-class HtSolrParameters(BaseSettings):
+class HTSolrParameters(BaseSettings):
     @staticmethod
     def remove_empty(value: str | None) -> str | None:
         return value if value else None
@@ -31,13 +31,13 @@ class HtSolrParameters(BaseSettings):
 
 
 # to instantiate:
-# HtSolrParameters(_env_prefix="solr_full_text_ro_")
+# HTSolrParameters(_env_prefix="solr_full_text_ro_")
 
 
-class HtSolrConnection:
+class HTSolrConnection:
     def __init__(
         self,
-        solr_params: HtSolrParameters,
+        solr_params: HTSolrParameters,
     ):
         """
         :param solr_params: The Solr connection parameters, including URL and optionally user and password

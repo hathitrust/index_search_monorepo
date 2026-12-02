@@ -7,7 +7,7 @@ import orjson
 import requests
 from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HtSolrConnection, HtSolrParameters
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 from requests.auth import HTTPBasicAuth
 
 logger = get_ht_logger(name=__name__)
@@ -52,8 +52,8 @@ class HTSolrAPI:
         """
         validate_timeout_seconds("read_timeout", read_timeout)
         validate_timeout_seconds("connect_timeout", connect_timeout)
-        self.connection = HtSolrConnection(
-            HtSolrParameters(
+        self.connection = HTSolrConnection(
+            HTSolrParameters(
                 url=solr_params.url,
                 username=solr_params.username,
                 password=None

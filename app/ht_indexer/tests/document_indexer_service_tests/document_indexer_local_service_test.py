@@ -59,7 +59,7 @@ def _http_error(status_code: int) -> requests.exceptions.HTTPError:
     return requests.exceptions.HTTPError(f"{status_code} error", response=_answer(status_code))
 
 
-# TODO untangle this: inject HtSolrConnection
+# TODO untangle this: inject HTSolrConnection
 # But it should pass now
 def _run_one_pass(
     folder: Path, answers: Mapping[str, requests.Response | Exception]

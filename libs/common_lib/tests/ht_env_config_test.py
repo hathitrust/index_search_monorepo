@@ -1,11 +1,11 @@
 import pytest
-from ht_utils.ht_env_config import HtEnvConfig
+from ht_utils.ht_env_config import HTEnvConfig
 from pydantic import ValidationError
 
 
 class TestHTEnvConfig:
     def test_returns_env_var(self) -> None:
-        assert HtEnvConfig().solr_full_text_ro.username == "admin"
+        assert HTEnvConfig().solr_full_text_ro.username == "admin"
 
     @pytest.mark.parametrize(
         ("var", "validation_error"),
@@ -20,7 +20,7 @@ class TestHTEnvConfig:
         monkeypatch.delenv(var, raising=False)
 
         with pytest.raises(ValidationError, match=validation_error):
-            HtEnvConfig()
+            HTEnvConfig()
 
     @pytest.mark.parametrize(
         ("var", "validation_error"),
@@ -35,13 +35,13 @@ class TestHTEnvConfig:
         monkeypatch.setenv(var, "")
 
         with pytest.raises(ValidationError, match=validation_error):
-            HtEnvConfig()
+            HTEnvConfig()
 
     def test_empty_solr_creds_return_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("SOLR_CATALOG_RO_USERNAME", "")
         monkeypatch.setenv("SOLR_CATALOG_RO_PASSWORD", "")
 
-        config = HtEnvConfig()
+        config = HTEnvConfig()
 
         assert config.solr_catalog_ro.username is None
         assert config.solr_catalog_ro.password is None
@@ -50,7 +50,7 @@ class TestHTEnvConfig:
         monkeypatch.setenv("SOLR_CATALOG_RO_USERNAME", "solruser")
         monkeypatch.setenv("SOLR_CATALOG_RO_PASSWORD", "solrpass")
 
-        config = HtEnvConfig()
+        config = HTEnvConfig()
 
         assert config.solr_catalog_ro.username == "solruser"
         assert config.solr_catalog_ro.password is not None

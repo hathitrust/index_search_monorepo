@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ht_document.ht_document import HtDocument
+from ht_document.ht_document import HTDocument
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_producer import (
     PublishConnectionError,
@@ -14,7 +14,7 @@ from ht_queue_service.queue_producer import (
 )
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_mysql import HtMysql
+from ht_utils.ht_mysql import HTMysql
 from ht_utils.ht_utils import get_error_message_by_document
 
 from .full_text_document_generator import FullTextDocumentGenerator
@@ -26,7 +26,7 @@ logger = get_ht_logger(name=__name__)
 class DocumentGeneratorService(QueueMultipleConsumer):
     def __init__(
         self,
-        db_conn: HtMysql,
+        db_conn: HTMysql,
         src_queue_settings: QueueSettings,
         tgt_queue_producer: QueueProducer | None,
         document_repository: str = "pairtree",
@@ -65,7 +65,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         htid_logger.info("Generating document")
 
         # Instantiate each document
-        ht_document = HtDocument(document_id=item_id, document_repository=document_repository)
+        ht_document = HTDocument(document_id=item_id, document_repository=document_repository)
 
         # TODO: Temporal local for testing using a sample of files
         #  Checking if the file exist, otherwise go to the next

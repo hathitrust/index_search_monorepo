@@ -38,7 +38,7 @@ class TestHTSolrAPI:
         mock_get.assert_called_once_with(get_solr_api.url, timeout=get_solr_api.timeout)
         assert solr_api_status.status_code == 200
 
-    # TODO use a mocked HtSolrConnection, test HtSolrConnection <-> requests interface
+    # TODO use a mocked HTSolrConnection, test HTSolrConnection <-> requests interface
     @patch("ht_indexer_api.ht_indexer_api.requests.post")
     def test_index_document_add(self, mock_post: MagicMock, get_solr_api: HTSolrAPI) -> None:
         """Mocks the HTTP call, not index_documents_from_file itself, so the method's own

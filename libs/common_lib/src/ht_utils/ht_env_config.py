@@ -24,7 +24,7 @@ class MysqlConnectionParameters(BaseModel):
     database: str = Field(min_length=1)
 
 
-class HtEnvConfig(BaseSettings):
+class HTEnvConfig(BaseSettings):
     """Object for configuration as defined by environment variables.
 
     This gives a single place to define what environment variables are used, to
@@ -45,4 +45,4 @@ class HtEnvConfig(BaseSettings):
     solr_full_text_rw: SolrConnectionParameters
 
 
-ht_env_config = HtEnvConfig()
+ht_env_config = HTEnvConfig()

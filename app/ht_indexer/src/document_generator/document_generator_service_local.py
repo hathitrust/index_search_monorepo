@@ -6,7 +6,7 @@ from typing import Any
 from catalog_metadata.ht_indexer_config import DOCUMENT_LOCAL_PATH
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_mysql import HtMysql
+from ht_utils.ht_mysql import HTMysql
 
 from .document_generator_service import DocumentGeneratorService
 from .generator_arguments import GeneratorServiceArguments
@@ -17,7 +17,7 @@ logger = get_ht_logger(name=__name__)
 class DocumentGeneratorServiceLocal(DocumentGeneratorService):
     def __init__(
         self,
-        db_conn: HtMysql,
+        db_conn: HTMysql,
         src_queue_settings: QueueSettings,
         document_local_path: str | None = DOCUMENT_LOCAL_PATH,
         document_repository: str = "local",

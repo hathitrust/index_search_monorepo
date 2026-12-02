@@ -115,7 +115,7 @@ class FullTextSearchRetrieverQueueService:
         solr_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
     ):
 
-        # TODO provide HtSolrConnection at constructor time?
+        # TODO provide HTSolrConnection at constructor time?
         self.solr_retriever = HTSolrAPI(solr_conn_params, read_timeout=solr_timeout)
         self.solr_retriever_query_params = solr_retriever_query_params
 
