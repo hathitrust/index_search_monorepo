@@ -46,7 +46,6 @@ class TestHTSearchQuery:
                 "bothPublishDateRange",
                 "format",
                 "htsource",
-                "callnoletters",
             ],
         }
 

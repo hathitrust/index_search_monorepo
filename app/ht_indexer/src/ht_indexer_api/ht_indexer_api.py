@@ -75,8 +75,6 @@ class HTSolrAPI:
 
     def get_solr_status(self) -> requests.Response:
         return self.connection.get_solr_status()
-        response = requests.get(self.url, timeout=self.timeout)
-        return response
 
     def index_documents(
         self, list_documents: list[dict[str, Any]], solr_url_json: str = "update/json/docs"

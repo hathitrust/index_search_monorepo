@@ -10,7 +10,6 @@ all:
                      "bothPublishDateRange",
                      "format",
                      "htsource",
-                     "callnoletters"
       ]
 
   fl: [ "id",
@@ -30,7 +29,6 @@ only_facets:
                      "countryOfPubStr",
                      "bothPublishDateRange",
                      "htsource",
-                     "callnoletters",
                     "rights"]
   fl: [ "id",
         "title",
