@@ -26,9 +26,6 @@ _FREE_TEXT_FIELDS = {"error", "error_detail"}
 
 
 class DocumentIndexerQueueService(QueueMultipleConsumer):
-    # Wait after a batch that put messages back: 1s, 2s, 4s... up to the cap.
-    BACKOFF_BASE_SECONDS = 1.0
-    BACKOFF_MAX_SECONDS = 60.0
     # A failed request logs at most this many ids. --batch_size can be up to 65535, and a line that
     # long may be dropped by the log system. `docs` always has the full count.
     MAX_LOGGED_IDS = 100
@@ -76,11 +73,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
             self.consecutive_retry_batches = 0
             return
         self.consecutive_retry_batches += 1
-        # The exponent is capped so a very long outage cannot overflow the float
-        delay = min(
-            self.BACKOFF_BASE_SECONDS * 2 ** min(self.consecutive_retry_batches - 1, 16),
-            self.BACKOFF_MAX_SECONDS,
-        )
+        delay = self.backoff_delay(self.consecutive_retry_batches)
         self.logger.info(
             "indexing_backoff",
             messages_put_back=self.retried_in_batch,

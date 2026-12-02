@@ -55,6 +55,8 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         # the `not tgt_local` branch, so a tgt_local instance would raise AttributeError the
         # first time publish_document() ran instead of failing predictably.
         self.tgt_queue_producer = tgt_queue_producer if not tgt_local else None
+        # Publishes the broker has nacked in a row; sets how long to wait before the next try
+        self.consecutive_refusals = 0
 
     def generate_full_text_entry(
         self, item_id: str, record: dict[str, Any], document_repository: str
@@ -139,6 +141,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             # try to publish the full text entry dictionary in the queue, if it fails, the message is
             # rejected
             self.publish_document(full_text_document)
+            self.consecutive_refusals = 0
             # Acknowledge the message to src_queue if the message is processed successfully and published in
             # the other queue
             if self.channel is None:
@@ -152,10 +155,24 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             logger.error("Publish cannot succeed, exiting", ht_id=item_id, error=str(e))
             raise
         except PublishError as e:
-            # Broker nacked the message: an infrastructure failure, not the message's fault. The source is not acked; put it back on the queue to be tried again.
-            logger.error("Publish failed, source message not acked", ht_id=item_id, error=str(e))
+            # Broker nacked the message: an infrastructure failure, not the message's fault, so it
+            # is never dead-lettered. Wait before putting the source back on the queue, so a nack
+            # that persists is not retried in a tight loop. The message stays unacked during the
+            # wait, so no other replica can pick it up and retry it sooner (ETT-2104).
+            self.consecutive_refusals += 1
+            delay = self.backoff_delay(self.consecutive_refusals)
+            logger.error(
+                "Publish failed, source message not acked",
+                ht_id=item_id,
+                error=str(e),
+                consecutive_refusals=self.consecutive_refusals,
+                wait_seconds=delay,
+            )
             if self.channel is None:
                 raise RuntimeError("Unable to establish a RabbitMQ channel") from e
+            # pika only answers heartbeats while doing I/O. This is safe because the longest wait
+            # (BACKOFF_MAX_SECONDS) is far below the heartbeat in generator_config.yml (600s).
+            time.sleep(delay)
             self.retry_message(self.channel, delivery_tag)
         except Exception as e:
             self.log_error_document_generator_service(e, message, delivery_tag)

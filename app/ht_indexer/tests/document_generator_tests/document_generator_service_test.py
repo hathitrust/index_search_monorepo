@@ -27,10 +27,19 @@ def _make_service_with_mocks(db_conn: Mock) -> DocumentGeneratorService:
     service.tgt_queue_producer = Mock()
     service.channel = MagicMock()
     service.requeue_message = False
+    service.consecutive_refusals = 0
     return service
 
 
 VALID_MESSAGE: dict[str, Any] = {"ht_id": "mdp.39015078560292"}
+
+
+@pytest.fixture
+def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the backoff waits instead of sleeping."""
+    recorded: list[float] = []
+    monkeypatch.setattr("document_generator.document_generator_service.time.sleep", recorded.append)
+    return recorded
 
 
 class TestDocumentGeneratorService:
@@ -81,7 +90,7 @@ class TestDocumentGeneratorService:
             reject.assert_called_once()
             ack.assert_not_called()
 
-    def test_publish_refused_requeues_without_ack_or_reject(self) -> None:
+    def test_publish_refused_requeues_without_ack_or_reject(self, sleeps: list[float]) -> None:
         publish_error = PublishRefusedError("nack")
         service, _ = self._make_service()
         with (
@@ -96,6 +105,59 @@ class TestDocumentGeneratorService:
         retry.assert_called_once_with(service.channel, 7)
         ack.assert_not_called()
         reject.assert_not_called()
+
+    def test_a_nack_that_persists_waits_longer_each_time_up_to_the_cap(
+        self, sleeps: list[float]
+    ) -> None:
+        """The message is only ever put back: never acked, never dead-lettered. Each wait ends
+        before the message is put back, so no other replica can pick it up in the meantime."""
+        service, _ = self._make_service()
+        waits_seen_at_retry: list[int] = []
+        with (
+            patch.object(service, "generate_full_text_entry", return_value={"id": "mdp.1"}),
+            patch.object(service, "publish_document", side_effect=PublishRefusedError("nack")),
+            patch.object(service, "positive_acknowledge") as ack,
+            patch.object(service, "reject_message") as reject,
+            patch.object(
+                service,
+                "retry_message",
+                side_effect=lambda channel, tag: waits_seen_at_retry.append(len(sleeps)),
+            ) as retry,
+            capture_logs() as entries,
+        ):
+            for delivery_tag in range(1, 9):
+                service.generate_document({"ht_id": "mdp.1"}, delivery_tag=delivery_tag)
+
+        assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+        # The nth message is put back after the nth wait, never before it
+        assert waits_seen_at_retry == [1, 2, 3, 4, 5, 6, 7, 8]
+        failures = [e for e in entries if e["event"] == "Publish failed, source message not acked"]
+        assert [e["consecutive_refusals"] for e in failures] == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert [e["wait_seconds"] for e in failures] == sleeps
+        assert retry.call_count == 8
+        ack.assert_not_called()
+        reject.assert_not_called()
+
+    def test_a_nack_that_clears_acks_the_message_and_resets_the_wait(
+        self, sleeps: list[float]
+    ) -> None:
+        service, _ = self._make_service()
+        refused = PublishRefusedError("nack")
+        with (
+            patch.object(service, "generate_full_text_entry", return_value={"id": "mdp.1"}),
+            patch.object(
+                service, "publish_document", side_effect=[refused, refused, None, refused]
+            ),
+            patch.object(service, "positive_acknowledge") as ack,
+            patch.object(service, "retry_message") as retry,
+        ):
+            for delivery_tag in range(1, 5):
+                service.generate_document({"ht_id": "mdp.1"}, delivery_tag=delivery_tag)
+
+        ack.assert_called_once_with(service.channel, 3)
+        assert retry.call_count == 3
+        # The refusal after the success starts again from the shortest wait
+        assert sleeps == [1.0, 2.0, 1.0]
 
     @pytest.mark.parametrize(
         "publish_error",

@@ -18,6 +18,9 @@ logger = get_ht_logger(name=__name__)
 class QueueMultipleConsumer(ABC):
     # This is used in at least one test. If it changes, let it change in one place.
     BATCH_SLEEP_LOG_MESSAGE = "No messages in the queue. Waiting for more messages..."
+    # Wait after consecutive failures that put messages back: 1s, 2s, 4s... up to the cap.
+    BACKOFF_BASE_SECONDS = 1.0
+    BACKOFF_MAX_SECONDS = 60.0
 
     def __init__(self, queue_settings: QueueSettings) -> None:
         """
@@ -146,6 +149,18 @@ class QueueMultipleConsumer(ABC):
             except Exception as e:
                 logger.error(f"[!] Error processing batch: {e}")
                 raise e
+
+    def backoff_delay(self, consecutive_failures: int) -> float:
+        """Seconds to wait after this many failures in a row (1 or more).
+
+        :param consecutive_failures: How many times in a row messages were put back
+        :return: The delay, doubling from BACKOFF_BASE_SECONDS up to BACKOFF_MAX_SECONDS
+        """
+        # The exponent is capped so a very long outage cannot overflow the float
+        return min(
+            self.BACKOFF_BASE_SECONDS * 2.0 ** min(consecutive_failures - 1, 16),
+            self.BACKOFF_MAX_SECONDS,
+        )
 
     def batch_sleep(self) -> None:
         """
