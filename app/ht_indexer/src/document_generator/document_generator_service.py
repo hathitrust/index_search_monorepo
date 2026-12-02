@@ -19,7 +19,6 @@ from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_mysql import HtMysql
 from ht_utils.ht_utils import get_error_message_by_document
-from pika.exceptions import AMQPError
 
 from .full_text_document_generator import FullTextDocumentGenerator
 from .generator_arguments import GeneratorServiceArguments
@@ -120,14 +119,19 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         self.reject_message(self.channel, delivery_tag)
 
     def close(self) -> None:
-        """Close the consumer channel, the producer channel and then the connection they share."""
+        """Close the consumer channel, the producer channel and then the connection they share.
+
+        Each step is guarded so a failure never stops the next one: the connection always closes."""
         try:
             if self.channel is not None and self.channel.is_open:
                 self.channel.close()
-        except AMQPError as err:  # the connection may already be gone
+        except Exception as err:  # the connection may already be gone
             logger.warning("Error closing the consumer channel", error=str(err))
-        if self.tgt_queue_producer is not None:
-            self.tgt_queue_producer.close()
+        try:
+            if self.tgt_queue_producer is not None:
+                self.tgt_queue_producer.close()
+        except Exception as err:
+            logger.warning("Error closing the producer channel", error=str(err))
         self.channel_creator.connection.close()
 
     def process_batch(self, batch: list[Any], delivery_tags: list[int]) -> bool:

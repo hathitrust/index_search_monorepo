@@ -44,7 +44,7 @@ class TestClose:
 
     def test_still_closes_the_connection_when_a_channel_cannot_close(self) -> None:
         service, consumer_channel, producer_channel, queue_connection, closed = _service()
-        consumer_channel.close.side_effect = StreamLostError("lost")
+        consumer_channel.close.side_effect = RuntimeError("not a pika error")
         producer_channel.close.side_effect = StreamLostError("lost")
 
         service.close()

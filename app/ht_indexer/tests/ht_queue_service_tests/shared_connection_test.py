@@ -1,4 +1,5 @@
 import time
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -38,16 +39,36 @@ class TestSharedConnectionIdle:
     the consumer's polling serves both channels.
     """
 
-    @staticmethod
-    def _build(queue_name: str) -> tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]:
-        settings = QueueTestSettings(queue_name=queue_name, heartbeat=HEARTBEAT_SECONDS)
+    @pytest.fixture
+    def shared(
+        self, random_queue_name: str
+    ) -> Iterator[tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]]:
+        """A consumer and a producer on one connection; the queues are deleted afterwards."""
+        settings = QueueTestSettings(queue_name=random_queue_name, heartbeat=HEARTBEAT_SECONDS)
         queue_connection = QueueConnection(settings)
         consumer = ConcreteQueueConsumer(settings, queue_connection)
         producer = QueueProducer(settings, queue_connection)
-        return queue_connection, consumer, producer
+        try:
+            yield queue_connection, consumer, producer
+        finally:
+            queue_connection.close()
+            # The connection under test may be dead: clean up through a new one
+            cleanup = QueueConnection(QueueTestSettings(queue_name=random_queue_name))
+            try:
+                assert cleanup.queue_connection is not None
+                channel = cleanup.queue_connection.channel()
+                manager = consumer.queue_manager
+                channel.queue_delete(manager.queue_name)
+                channel.queue_delete(manager.dead_letter_queue_name)
+                channel.exchange_delete(manager.main_exchange_name)
+                channel.exchange_delete(manager.dlx_exchange)
+            finally:
+                cleanup.close()
 
-    def test_publishes_after_idle_while_the_consumer_polls(self, random_queue_name: str) -> None:
-        queue_connection, consumer, producer = self._build(random_queue_name)
+    def test_publishes_after_idle_while_the_consumer_polls(
+        self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
+    ) -> None:
+        queue_connection, consumer, producer = shared
         assert consumer.channel is not None
 
         deadline = time.monotonic() + IDLE_SECONDS
@@ -59,19 +80,14 @@ class TestSharedConnectionIdle:
 
         assert queue_connection.queue_connection is not None
         assert queue_connection.queue_connection.is_open
-        consumer.channel.queue_purge(consumer.queue_manager.queue_name)
-        producer.close()
-        consumer.channel.close()
-        queue_connection.close()
 
     def test_control_the_broker_closes_an_idle_connection_nobody_polls(
-        self, random_queue_name: str
+        self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
     ) -> None:
         """Without polling the same wait kills the connection: the test above proves something."""
-        queue_connection, _, producer = self._build(random_queue_name)
+        _, _, producer = shared
 
         time.sleep(IDLE_SECONDS)
 
         with pytest.raises(PublishConnectionError):
             producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})
-        queue_connection.close()
