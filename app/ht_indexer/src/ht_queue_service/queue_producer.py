@@ -251,6 +251,7 @@ class QueueProducer:
         :raises PublishUnroutableError: when the broker returns the message (no binding).
         :raises PublishConnectionError: when unknown outcome (timeout), retired channel, another publish in flight,
             and failed channel or queue setup.
+        :raises UnexpectedError: retire the channel and propagate unchanged.
         """
 
         ht_id = get_queue_message_id(queue_message)
@@ -286,6 +287,7 @@ class QueueProducer:
                 raise PublishConnectionError(
                     f"Channel closed before publish (queue: {self.queue_manager.queue_name}), ht_id={ht_id}"
                 )
+
             outcome_future = publish_channel.begin()
 
             # Only schedules the write on pika's IOLoop thread: nothing is confirmed when it returns.
@@ -327,6 +329,12 @@ class QueueProducer:
             raise PublishConnectionError(
                 f"Connection lost publishing ht_id={ht_id}: {err}"
             ) from err
+        except Exception:
+            if publish_channel is not None:
+                publish_channel.retire()
+            self._discard_thread_channel()
+            logger.error("Publish failed unexpectedly", ht_id=ht_id, exc_info=True)
+            raise
 
         if outcome == "returned":
             logger.error(

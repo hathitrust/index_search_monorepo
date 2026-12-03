@@ -65,6 +65,7 @@ class TestQueueProducer:
         assert json.loads(body) == message
         producer_instance.channel.pika_channel.basic_ack(delivery_tag=method.delivery_tag)
 
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("limit", "expectation", "published"),
@@ -356,6 +357,18 @@ class TestPublishWithFakeChannel:
         assert len(channel.publish_calls) == 1  # no retry
         assert get_channel.call_count == 1  # no reconnect: the channel was opened once, in __init__
         assert channel.close_calls == [5]  # the channel is retired
+
+    def test_publish_messages_unexpected_error_retires_channel_and_reraises(
+        self,
+        make_fake_producer: Callable[..., tuple[QueueProducer, FakeChannel, Any]],
+    ) -> None:
+        error = ValueError("cannot encode")
+        producer, channel, _ = make_fake_producer(error)
+
+        with pytest.raises(ValueError) as raised:
+            producer.publish_messages(message)
+
+        assert (raised.value, channel.close_calls) == (error, [5])
 
     @pytest.mark.parametrize(
         ("make_unusable", "expected_message"),
@@ -711,13 +724,19 @@ class TestProducerStartup:
         connection.channel.side_effect = channel_error  # None keeps return_value
 
         with (
-            patch.object(QueueManager, "is_ready", return_value=set_up_error is None, side_effect=is_ready_error),
+            patch.object(
+                QueueManager,
+                "is_ready",
+                return_value=set_up_error is None,
+                side_effect=is_ready_error,
+            ),
             patch.object(QueueManager, "set_up_queue", side_effect=set_up_error),
             pytest.raises(PublishConnectionError, match=expected_message) as raised,
         ):
             QueueProducer(queue_settings, queue_connection=connection)
 
         assert raised.value.__cause__ is not None
+
 
 @pytest.mark.parametrize(
     "send_late_confirm",
