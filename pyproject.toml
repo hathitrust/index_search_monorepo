@@ -29,6 +29,7 @@ exclude = []  # Exclude the individual packages to avoid trying to build/install
 # default-groups = "all"
 package = false # This is the monorepo root, not a package itself. So we set this to false to avoid trying to build/install it as a package.
 exclude-newer = "7 days"
+required-version = ">=0.13.5"
 
 [tool.pytest.ini_options]
 minversion = "6.0"
