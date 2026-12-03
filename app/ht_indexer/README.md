@@ -460,6 +460,10 @@ docker compose up document-generator -d
 This container will automatically start the script `python -m document_generator.document_generator_service` that will
 be retrieving the documents from the retriever_queue and will publish a new message in indexer_queue
 
+The generator uses one RabbitMQ connection for both queues, so their host, username, password and heartbeat must
+match, or it exits at startup. To change the heartbeat, set both `RABBITMQ_GENERATOR_SRC_HEARTBEAT` and
+`RABBITMQ_GENERATOR_TGT_HEARTBEAT` to the same value.
+
 * **Indexer service**
 
 ```

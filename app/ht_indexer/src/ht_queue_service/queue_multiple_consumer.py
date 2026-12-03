@@ -9,6 +9,7 @@ import pika
 from ht_utils.ht_logger import get_ht_logger
 
 from ht_queue_service.channel_creator import ChannelCreator
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_settings import QueueSettings
 
@@ -22,10 +23,13 @@ class QueueMultipleConsumer(ABC):
     BACKOFF_BASE_SECONDS = 1.0
     BACKOFF_MAX_SECONDS = 60.0
 
-    def __init__(self, queue_settings: QueueSettings) -> None:
+    def __init__(
+        self, queue_settings: QueueSettings, queue_connection: QueueConnection | None = None
+    ) -> None:
         """
         This class is used to consume a batch of messages from the queue
         :param queue_settings: queue configuration object containing queue_name, exchange_name,
+        :param queue_connection: an open connection to share. A new one is opened if not given.
 
         Consumer class handles additional attributes like:
         - requeue_message: If True, messages will be requeued to the queue if processing fails, otherwise they
@@ -33,7 +37,7 @@ class QueueMultipleConsumer(ABC):
         - shutdown_on_empty_queue: If True, the consumer will stop consuming messages when the queue is empty
         """
 
-        self.channel_creator = ChannelCreator(queue_settings)
+        self.channel_creator = ChannelCreator(queue_settings, queue_connection)
         self.channel = self.channel_creator.get_channel()
 
         self.queue_manager = QueueManager(queue_settings)

@@ -2,10 +2,12 @@ import json
 import os
 import uuid
 from typing import Any, Protocol
+from unittest.mock import MagicMock
 
 import pytest
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
 from ht_queue_service.channel_creator import ChannelCreator
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
@@ -79,6 +81,25 @@ def get_item_metadata(
 @pytest.fixture
 def solr_catalog_url() -> str:
     return ht_env_config.solr_catalog_ro.url
+
+
+@pytest.fixture
+def fake_queue_connection() -> MagicMock:
+    """A QueueConnection that hands out a new fake channel each time one is asked for.
+
+    The channels are kept in `.channels`, in the order they were created.
+    """
+    queue_connection = MagicMock(spec=QueueConnection)
+    queue_connection.channels = []
+
+    def new_channel() -> MagicMock:
+        channel = MagicMock()
+        queue_connection.channels.append(channel)
+        return channel
+
+    queue_connection.queue_connection = MagicMock(is_closed=False)
+    queue_connection.queue_connection.channel.side_effect = new_channel
+    return queue_connection
 
 
 @pytest.fixture

@@ -1,10 +1,13 @@
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 from ht_document.ht_document import HtDocument
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_producer import (
     PublishConnectionError,
@@ -31,6 +34,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         tgt_queue_producer: QueueProducer | None,
         document_repository: str = "pairtree",
         tgt_local: bool = False,
+        queue_connection: QueueConnection | None = None,
     ):
         """
         This class is responsible to retrieve from the queue a message with metadata at item level and generate
@@ -42,9 +46,10 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         :param tgt_local: Indicates if the document will be published in a queue or locally
         :param document_repository: Parameter to know if the plain text of the items is in the local or remote
         repository
+        :param queue_connection: Connection shared with tgt_queue_producer. A new one is opened if not given.
         """
 
-        super().__init__(src_queue_settings)
+        super().__init__(src_queue_settings, queue_connection)
 
         # Instantiate the document generator object
         self.document_generator = FullTextDocumentGenerator(db_conn)
@@ -115,6 +120,22 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             raise RuntimeError("Unable to establish a RabbitMQ channel")
         self.reject_message(self.channel, delivery_tag)
 
+    def close(self) -> None:
+        """Close the consumer channel, the producer channel and then the connection they share.
+
+        Each step is guarded so a failure never stops the next one: the connection always closes."""
+        try:
+            if self.channel is not None and self.channel.is_open:
+                self.channel.close()
+        except Exception as err:  # the connection may already be gone
+            logger.warning("Error closing the consumer channel", error=str(err))
+        try:
+            if self.tgt_queue_producer is not None:
+                self.tgt_queue_producer.close()
+        except Exception as err:
+            logger.warning("Error closing the producer channel", error=str(err))
+        self.channel_creator.connection.close()
+
     def process_batch(self, batch: list[Any], delivery_tags: list[int]) -> bool:
         for message, tag in zip(batch, delivery_tags, strict=True):
             self.generate_document(message, tag)
@@ -178,6 +199,13 @@ class DocumentGeneratorService(QueueMultipleConsumer):
             self.log_error_document_generator_service(e, message, delivery_tag)
 
 
+def exit_on_sigterm(signum: int, frame: FrameType | None) -> None:
+    """Turn SIGTERM (docker stop, Kubernetes) into a normal exit, so main() closes the RabbitMQ
+    channels and the connection. Python would otherwise end without running any cleanup."""
+    logger.info("SIGTERM received, shutting down")
+    raise SystemExit(0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     init_args_obj = GeneratorServiceArguments(parser)
@@ -188,8 +216,14 @@ def main() -> None:
         init_args_obj.tgt_queue_producer,
         init_args_obj.document_repository,
         tgt_local=init_args_obj.tgt_local,
+        queue_connection=init_args_obj.queue_connection,
     )
-    if not document_generator_service.start_consuming():
+    signal.signal(signal.SIGTERM, exit_on_sigterm)
+    try:
+        consumed = document_generator_service.start_consuming()
+    finally:
+        document_generator_service.close()
+    if not consumed:
         # The error was already logged by start_consuming; exit non-zero so the orchestrator restarts us
         logger.error("[!] Exiting")
         sys.exit(1)

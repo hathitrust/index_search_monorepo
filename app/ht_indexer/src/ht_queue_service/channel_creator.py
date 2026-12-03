@@ -23,11 +23,22 @@ class ChannelCreator:
     Behaviour:
         - This class ensures that multiple threads can safely create channels from the same connection.
         - It uses a threading.lock to synchronize access to the connection when creating channels.
+        - The lock belongs to this creator. Two creators sharing one QueueConnection do not
+          synchronize with each other, and pika's BlockingConnection is not thread-safe, so a shared
+          connection must be used from a single thread (as the generator does).
     """
 
-    def __init__(self, queue_settings: QueueSettings):
+    def __init__(
+        self, queue_settings: QueueSettings, queue_connection: QueueConnection | None = None
+    ):
+        """
+        :param queue_settings: used to open a connection when none is given
+        :param queue_connection: an open connection to share; its settings then apply
+        """
         # TODO: Implement retry logic with exponential backoff for establishing the connection
-        self.connection = QueueConnection(queue_settings)
+        self.connection = (
+            queue_connection if queue_connection is not None else QueueConnection(queue_settings)
+        )
 
         # Thread-safe channel creation for multi-threaded environments
         self._channel_lock = threading.Lock()
