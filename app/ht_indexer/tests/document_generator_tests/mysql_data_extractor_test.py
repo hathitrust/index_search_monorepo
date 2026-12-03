@@ -135,3 +135,4 @@ class TestMysqlMetadataExtractorDatabaseRetry:
         assert_log_entry(entries, event="MySQL retry 2", ht_id="mdp.39015012345678")
         assert_log_entry(entries, event="MySQL retry 3", ht_id="mdp.39015012345678")
         assert_log_entry(entries, event="MySQL retry 4", ht_id="mdp.39015012345678")
+        assert_log_entry(entries, level="warning", ht_id="mdp.39015012345678")

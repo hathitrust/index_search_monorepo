@@ -160,6 +160,8 @@ class MysqlMetadataExtractor:
                 break
             except (sqlalchemy.exc.OperationalError, sqlalchemy.exc.TimeoutError) as err:
                 if retry >= DATABASE_MAX_RETRIES:
-                    logger.warn(f"database retries exhausted: {err}.", ht_id=doc_id, exc_info=True)
+                    logger.warning(
+                        f"database retries exhausted: {err}.", ht_id=doc_id, exc_info=True
+                    )
                     raise
         return result
