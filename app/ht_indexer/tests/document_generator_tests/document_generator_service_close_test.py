@@ -1,55 +1,58 @@
 import signal
+from typing import NamedTuple
 from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import QueueTestSettings
 from document_generator import document_generator_service as module
 from document_generator.document_generator_service import DocumentGeneratorService
-from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import QueueProducer
 from pika.exceptions import StreamLostError
 
 
-def _service() -> tuple[DocumentGeneratorService, MagicMock, MagicMock, MagicMock, list[str]]:
-    """A generator on one fake connection that hands out a consumer and a producer channel"""
-    closed: list[str] = []
-    consumer_channel, producer_channel = MagicMock(), MagicMock()
-    consumer_channel.close.side_effect = lambda: closed.append("consumer channel")
-    producer_channel.close.side_effect = lambda: closed.append("producer channel")
+class GeneratorOnFakeConnection(NamedTuple):
+    service: DocumentGeneratorService
+    consumer_channel: MagicMock
+    producer_channel: MagicMock
+    closed: list[str]  # what was closed, in order
 
-    queue_connection = MagicMock(spec=QueueConnection)
-    queue_connection.queue_connection = MagicMock(is_closed=False)
-    queue_connection.queue_connection.channel.side_effect = [
-        producer_channel,
-        consumer_channel,
-    ]  # the producer is built first
-    queue_connection.close.side_effect = lambda: closed.append("connection")
+
+@pytest.fixture
+def generator(fake_queue_connection: MagicMock) -> GeneratorOnFakeConnection:
+    """A generator on one fake connection that records the order things are closed in"""
+    closed: list[str] = []
+    fake_queue_connection.close.side_effect = lambda: closed.append("connection")
 
     settings = QueueTestSettings()
-    producer = QueueProducer(settings, queue_connection)
+    producer = QueueProducer(settings, fake_queue_connection)
     service = DocumentGeneratorService(
-        MagicMock(), settings, producer, queue_connection=queue_connection
+        MagicMock(), settings, producer, queue_connection=fake_queue_connection
     )
-    return service, consumer_channel, producer_channel, queue_connection, closed
+    producer_channel, consumer_channel = (
+        fake_queue_connection.channels
+    )  # the producer is built first
+    consumer_channel.close.side_effect = lambda: closed.append("consumer channel")
+    producer_channel.close.side_effect = lambda: closed.append("producer channel")
+    return GeneratorOnFakeConnection(service, consumer_channel, producer_channel, closed)
 
 
 class TestClose:
-    def test_closes_both_channels_and_then_the_connection(self) -> None:
-        service, _, _, queue_connection, closed = _service()
+    def test_closes_both_channels_and_then_the_connection(
+        self, generator: GeneratorOnFakeConnection
+    ) -> None:
+        generator.service.close()
 
-        service.close()
+        assert generator.closed == ["consumer channel", "producer channel", "connection"]
 
-        assert closed == ["consumer channel", "producer channel", "connection"]
-        queue_connection.close.assert_called_once()
+    def test_still_closes_the_connection_when_a_channel_cannot_close(
+        self, generator: GeneratorOnFakeConnection
+    ) -> None:
+        generator.consumer_channel.close.side_effect = RuntimeError("not a pika error")
+        generator.producer_channel.close.side_effect = StreamLostError("lost")
 
-    def test_still_closes_the_connection_when_a_channel_cannot_close(self) -> None:
-        service, consumer_channel, producer_channel, queue_connection, closed = _service()
-        consumer_channel.close.side_effect = RuntimeError("not a pika error")
-        producer_channel.close.side_effect = StreamLostError("lost")
+        generator.service.close()
 
-        service.close()
-
-        assert closed == ["connection"]
+        assert generator.closed == ["connection"]
 
 
 class TestSigterm:
