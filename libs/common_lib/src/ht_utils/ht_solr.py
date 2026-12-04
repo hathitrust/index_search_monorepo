@@ -34,13 +34,7 @@ class HTSolrParameters(BaseSettings):
     read_timeout: Annotated[PositiveFloat, AllowInfNan(False)] = 120.0
 
 
-# to instantiate:
-# HTSolrParameters(_env_prefix="solr_full_text_ro_")
-
-
 class HTSolrConnection:
-    # TODO static method for getting catalog, full-text rw, etc
-
     @staticmethod
     def catalog_search(**kwargs: Any) -> HTSolrConnection:
         return HTSolrConnection.for_env("solr_catalog_ro", **kwargs)

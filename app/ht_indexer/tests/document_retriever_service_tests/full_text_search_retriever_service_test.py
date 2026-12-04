@@ -645,8 +645,6 @@ class TestRetrieverPublishCounts:
             mock_solr_conn(),
             {},
         )
-
-        # TODO what is this doing? Can we put these on the queue or solr?
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
