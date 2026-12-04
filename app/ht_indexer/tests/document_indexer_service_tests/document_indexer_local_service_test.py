@@ -1,4 +1,3 @@
-import sys
 from collections.abc import Mapping, MutableMapping
 from os.path import basename
 from pathlib import Path
@@ -9,15 +8,6 @@ import pytest
 import requests
 from document_indexer_service import document_indexer_local_service
 from ht_utils.testing import assert_log_entry, capture_logs
-
-
-def _run_main(monkeypatch: pytest.MonkeyPatch, *extra: str) -> MagicMock:
-    """Run main() with the indexing loop replaced; return the HTSolrAPI it built."""
-    monkeypatch.setattr(sys, "argv", ["indexer", *extra])
-    with patch.object(document_indexer_local_service, "DocumentIndexerLocalService") as service:
-        document_indexer_local_service.main()
-    solr_api: MagicMock = service.call_args.args[0]
-    return solr_api
 
 
 class _StopLoop(BaseException):
@@ -34,8 +24,6 @@ def _http_error(status_code: int) -> requests.exceptions.HTTPError:
     return requests.exceptions.HTTPError(f"{status_code} error", response=_answer(status_code))
 
 
-# TODO untangle this: inject HTSolrConnection
-# But it should pass now
 def _run_one_pass(
     folder: Path, answers: Mapping[str, requests.Response | Exception]
 ) -> tuple[MagicMock, list[MutableMapping[str, Any]]]:
@@ -48,16 +36,16 @@ def _run_one_pass(
             raise answer
         return answer
 
-    solr_api = MagicMock()
-    solr_api.index_documents_from_file.side_effect = index_documents_from_file
-    service = document_indexer_local_service.DocumentIndexerLocalService(solr_api)
+    solr_conn = MagicMock()
+    solr_conn.index_documents_from_file.side_effect = index_documents_from_file
+    service = document_indexer_local_service.DocumentIndexerLocalService(solr_conn)
     with (
         capture_logs() as logs,
         patch.object(document_indexer_local_service, "sleep", side_effect=_StopLoop),
         pytest.raises(_StopLoop),
     ):
         service.indexer_service(str(folder))
-    return solr_api, logs
+    return solr_conn, logs
 
 
 def _make_files(folder: Path, *names: str) -> None:
@@ -77,12 +65,12 @@ def test_a_file_that_solr_rejects_is_logged_and_kept(tmp_path: Path) -> None:
 def test_a_rejected_file_does_not_hold_back_the_other_files(tmp_path: Path) -> None:
     _make_files(tmp_path, "bad.json", "good1.json", "good2.json")
 
-    solr_api, _ = _run_one_pass(
+    solr_conn, _ = _run_one_pass(
         tmp_path,
         {"bad.json": _http_error(400), "good1.json": _answer(200), "good2.json": _answer(200)},
     )
 
-    assert solr_api.index_documents_from_file.call_count == 3
+    assert solr_conn.index_documents_from_file.call_count == 3
     assert sorted(path.name for path in tmp_path.iterdir()) == ["bad.json"]
 
 
@@ -98,13 +86,13 @@ def test_files_are_cleaned_up_after_any_successful_answer(tmp_path: Path) -> Non
 def test_the_pass_stops_when_solr_cannot_be_reached(tmp_path: Path) -> None:
     _make_files(tmp_path, "a.json", "b.json")
 
-    solr_api, logs = _run_one_pass(
+    solr_conn, logs = _run_one_pass(
         tmp_path,
         {name: requests.exceptions.ConnectionError("down") for name in ("a.json", "b.json")},
     )
 
     # The second file would fail the same way, so it is not tried
-    assert solr_api.index_documents_from_file.call_count == 1
+    assert solr_conn.index_documents_from_file.call_count == 1
     assert_log_entry(logs, event="local_indexing_failed", status_code=None)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["a.json", "b.json"]
 
@@ -114,11 +102,11 @@ def test_a_file_that_cannot_be_read_is_logged_and_does_not_hold_back_the_others(
 ) -> None:
     _make_files(tmp_path, "gone.json", "good.json")
 
-    solr_api, logs = _run_one_pass(
+    solr_conn, logs = _run_one_pass(
         tmp_path, {"gone.json": FileNotFoundError("gone"), "good.json": _answer(200)}
     )
 
-    assert solr_api.index_documents_from_file.call_count == 2
+    assert solr_conn.index_documents_from_file.call_count == 2
     assert_log_entry(logs, event="local_indexing_failed", file="gone.json", status_code=None)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["gone.json"]
 
@@ -129,9 +117,9 @@ def test_a_file_that_cannot_be_deleted_after_indexing_does_not_stop_the_pass(
     _make_files(tmp_path, "a.json", "b.json")
 
     with patch("os.remove", side_effect=PermissionError("denied")):
-        solr_api, logs = _run_one_pass(tmp_path, {"a.json": _answer(200), "b.json": _answer(200)})
+        solr_conn, logs = _run_one_pass(tmp_path, {"a.json": _answer(200), "b.json": _answer(200)})
 
-    assert solr_api.index_documents_from_file.call_count == 2
+    assert solr_conn.index_documents_from_file.call_count == 2
     assert_log_entry(logs, event="local_indexing_failed", status_code=None, error="denied")
 
 

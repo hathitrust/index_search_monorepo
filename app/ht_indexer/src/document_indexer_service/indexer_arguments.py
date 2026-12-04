@@ -1,9 +1,6 @@
 import argparse
 import sys
 
-from ht_indexer_api.ht_indexer_api import (
-    HTSolrAPI,
-)
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
@@ -45,7 +42,7 @@ class IndexerServiceArguments:
 
         self.args = parser.parse_args()
 
-        self.solr_api_full_text = HTSolrAPI(HTSolrConnection.full_text_indexer())
+        self.solr_conn = HTSolrConnection.full_text_indexer()
 
         self.document_local_path = self.args.document_local_path
 
