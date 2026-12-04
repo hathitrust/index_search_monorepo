@@ -19,6 +19,8 @@ logger = get_ht_logger(name=__name__)
 
 class GeneratorSourceQueueSettings(QueueSettings):
     model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
         env_prefix="RABBITMQ_GENERATOR_SRC_",
         yaml_file=generator_config_file_path / "generator_config.yml",
         yaml_config_section="src_queue",
@@ -27,6 +29,8 @@ class GeneratorSourceQueueSettings(QueueSettings):
 
 class GeneratorTargetQueueSettings(QueueSettings):
     model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
         env_prefix="RABBITMQ_GENERATOR_TGT_",
         yaml_file=generator_config_file_path / "generator_config.yml",
         yaml_config_section="tgt_queue",
@@ -84,10 +88,10 @@ class GeneratorServiceArguments:
         self.document_repository: str = self.args.document_repository
         self.document_local_path: str | None = self.args.document_local_path
 
-    def get_db_conn(self, pool_size: int = 1) -> HTMysql:
+    def get_db_conn(self) -> HTMysql:
         """Create (once) and return a MySQL connection."""
         try:
-            self.db_conn = get_mysql_conn(pool_size=pool_size)
+            self.db_conn = get_mysql_conn()
         except Exception as e:
             logger.error(
                 f"Failed to create MySQL connection: "

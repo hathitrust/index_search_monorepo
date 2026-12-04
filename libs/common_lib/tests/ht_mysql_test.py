@@ -5,21 +5,65 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import sqlalchemy.exc
-from ht_utils.ht_mysql import HTMysql, get_mysql_conn
+from ht_utils.ht_mysql import HTMysql, HTMysqlParameters, get_mysql_conn
 from ht_utils.testing import capture_logs
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.pool import QueuePool
 
 
 @pytest.fixture(autouse=True)
 def reset_ht_mysql_singleton() -> Generator[None]:
-    """HTMysql._engine/_engine_config are class-level singletons; reset them before each
+    """HTMysql._engine/_mysql_params are class-level singletons; reset them before each
     test so tests don't depend on execution order or leak config across the test session."""
     HTMysql._engine = None
-    HTMysql._engine_config = None
+    HTMysql._mysql_params = None
     yield
     HTMysql._engine = None
-    HTMysql._engine_config = None
+    HTMysql._mysql_params = None
+
+
+def fake_mysql_parameters() -> HTMysqlParameters:
+    return HTMysqlParameters(
+        _env_prefix="MYSQL_TEST_",
+        host="host",
+        username="user",
+        password="pass",
+        database="db",
+    )
+
+
+class TestHTMysqlParameters:
+    class TestHTEnvConfig:
+        @pytest.mark.parametrize(
+            ("var", "validation_error"),
+            [
+                pytest.param("MYSQL_TEST_PASSWORD", "password"),
+                pytest.param("MYSQL_TEST_USERNAME", "username"),
+            ],
+        )
+        def test_raises_error_when_missing(
+            self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
+        ) -> None:
+            monkeypatch.delenv(var, raising=False)
+
+            with pytest.raises(ValidationError, match=validation_error):
+                HTMysqlParameters(_env_prefix="MYSQL_TEST_")
+
+        @pytest.mark.parametrize(
+            ("var", "validation_error"),
+            [
+                pytest.param("MYSQL_TEST_PASSWORD", "password"),
+                pytest.param("MYSQL_TEST_USERNAME", "username"),
+            ],
+        )
+        def test_raises_error_when_empty(
+            self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
+        ) -> None:
+            monkeypatch.setenv(var, "")
+
+            with pytest.raises(ValidationError, match=validation_error):
+                HTMysqlParameters(_env_prefix="MYSQL_TEST_")
 
 
 class TestHTMysql:
@@ -38,10 +82,10 @@ class TestHTMysql:
     def test_second_construction_with_same_config_reuses_the_engine(
         self, mock_create_engine: MagicMock
     ) -> None:
-        HTMysql("host", "user", "pass", "db")
+        HTMysql(fake_mysql_parameters())
         engine_after_first = HTMysql._engine
 
-        HTMysql("host", "user", "pass", "db")
+        HTMysql(fake_mysql_parameters())
 
         assert HTMysql._engine is engine_after_first
         mock_create_engine.assert_called_once()
@@ -50,12 +94,16 @@ class TestHTMysql:
     def test_second_construction_with_different_config_raises(
         self, mock_create_engine: MagicMock
     ) -> None:
-        HTMysql("host", "user", "pass", "db")
+        HTMysql(fake_mysql_parameters())
 
         with pytest.raises(
             RuntimeError, match="Engine already created with different configuration"
         ):
-            HTMysql("other-host", "user", "pass", "db")
+            HTMysql(
+                HTMysqlParameters(
+                    host="other_host", username="user", password="pass", database="db"
+                )
+            )
 
     def test_get_engine_raises_before_any_construction(self) -> None:
         with pytest.raises(RuntimeError, match="HTMysql engine not initialized"):
@@ -80,7 +128,7 @@ class TestHTMysql:
         monkeypatch.setattr("ht_utils.ht_mysql.create_engine", slow_create_engine)
 
         threads = [
-            threading.Thread(target=HTMysql, args=("host", "user", "pass", "db")) for _ in range(8)
+            threading.Thread(target=HTMysql, args=(fake_mysql_parameters(),)) for _ in range(8)
         ]
         for thread in threads:
             thread.start()
@@ -119,7 +167,14 @@ class TestHTMysql:
         secret = "S3cr3t-Pa55word-do-not-log"
 
         with capture_logs() as entries, pytest.raises(sqlalchemy.exc.SQLAlchemyError) as exc_info:
-            HTMysql("localhost", "some-user", secret, "some_database")
+            HTMysql(
+                HTMysqlParameters(
+                    host="default.invalid",
+                    username="some-user",
+                    password=secret,
+                    database="some_database",
+                )
+            )
 
         errors = [e for e in entries if e["log_level"] == "error"]
         assert errors

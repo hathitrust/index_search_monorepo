@@ -2,7 +2,7 @@ from typing import Annotated, Any
 
 import requests
 from pydantic import AfterValidator, AllowInfNan, Field, PositiveFloat, SecretStr
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from requests.auth import HTTPBasicAuth
 
 from ht_utils.ht_logger import get_ht_logger
@@ -32,6 +32,8 @@ class HTSolrParameters(BaseSettings):
     # Seconds to wait for Solr to send data. It is the longest silence allowed between bytes, not a limit
     # on the whole request, so a slow batch that keeps sending data does not hit it.
     read_timeout: Annotated[PositiveFloat, AllowInfNan(False)] = 120.0
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
 class HTSolrConnection:

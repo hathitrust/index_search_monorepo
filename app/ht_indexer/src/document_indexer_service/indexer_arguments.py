@@ -17,6 +17,8 @@ logger = get_ht_logger(name=__name__)
 
 class IndexerQueueSettings(QueueSettings):
     model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
         env_prefix="RABBITMQ_INDEXER_",
         yaml_file=indexer_config_file_path / "indexer_config.yml",
         yaml_config_section="queue",
