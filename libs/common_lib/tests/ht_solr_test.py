@@ -133,8 +133,9 @@ def test_query_stream_has_single_slash_before_query(solr_url: str) -> None:
         solr_conn.query_stream({"q": "*:*"})
         assert mock_request.call_args.args[0] == "http://solr:8983/solr/catalog/query"
 
+
 def solr_test_parameters() -> HTSolrParameters:
-    return HTSolrParameters(_env_prefix="SOLR_TEST_",url="http://solr")
+    return HTSolrParameters(_env_prefix="SOLR_TEST_", url="http://solr")
 
 
 def test_solr_params_read_connect_timeout_from_env(monkeypatch: pytest.MonkeyPatch) -> None:

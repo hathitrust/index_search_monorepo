@@ -4,9 +4,6 @@ from pydantic import ValidationError
 
 
 class TestHTEnvConfig:
-    def test_returns_env_var(self) -> None:
-        assert HTEnvConfig().solr_full_text_ro.username == "admin"
-
     @pytest.mark.parametrize(
         ("var", "validation_error"),
         [
@@ -36,22 +33,3 @@ class TestHTEnvConfig:
 
         with pytest.raises(ValidationError, match=validation_error):
             HTEnvConfig()
-
-    def test_empty_solr_creds_return_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("SOLR_CATALOG_RO_USERNAME", "")
-        monkeypatch.setenv("SOLR_CATALOG_RO_PASSWORD", "")
-
-        config = HTEnvConfig()
-
-        assert config.solr_catalog_ro.username is None
-        assert config.solr_catalog_ro.password is None
-
-    def test_set_solr_creds_return_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("SOLR_CATALOG_RO_USERNAME", "solruser")
-        monkeypatch.setenv("SOLR_CATALOG_RO_PASSWORD", "solrpass")
-
-        config = HTEnvConfig()
-
-        assert config.solr_catalog_ro.username == "solruser"
-        assert config.solr_catalog_ro.password is not None
-        assert config.solr_catalog_ro.password.get_secret_value() == "solrpass"

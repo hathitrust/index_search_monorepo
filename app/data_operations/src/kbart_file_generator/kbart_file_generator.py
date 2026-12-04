@@ -11,8 +11,8 @@ from pathlib import Path
 import click
 import structlog
 from ht_search.export_all_results import SolrExporter, SolrResult
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import (
     normalize_catalog_id_stripped_zeros,
     write_metadata_summary,
@@ -207,7 +207,7 @@ class KBARTFileGenerator:
     def matching_solr_records(self) -> Generator[SolrResult]:
 
         solr_exporter = SolrExporter(
-            ht_env_config.solr_catalog_ro,
+            HTSolrConnection.catalog_search(),
             "env-not-used",
         )
 

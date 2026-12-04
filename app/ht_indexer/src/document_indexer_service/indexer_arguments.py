@@ -1,28 +1,18 @@
 import argparse
 import sys
-from typing import Annotated
 
 from ht_indexer_api.ht_indexer_api import (
     HTSolrAPI,
 )
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
-from pydantic import AllowInfNan, PositiveFloat, ValidationError
+from ht_utils.ht_solr import HTSolrConnection
+from pydantic import ValidationError
 from pydantic_settings import SettingsConfigDict
 
 from . import indexer_config_file_path
 
 logger = get_ht_logger(name=__name__)
-
-# Higher than the HTSolrAPI default (10s), which the search and retriever code still use: while
-# uploading a batch, Solr may stop reading for longer than that and the upload is cut.
-INDEXER_CONNECT_TIMEOUT_SECONDS = 60.0
-
-
-class IndexerSolrParameters(HTSolrParameters):
-    model_config = SettingsConfigDict(env_prefix="SOLR_FULL_TEXT_RW_")
-    connect_timeout: Annotated[PositiveFloat, AllowInfNan(False)] = INDEXER_CONNECT_TIMEOUT_SECONDS
 
 
 class IndexerQueueSettings(QueueSettings):
@@ -53,7 +43,7 @@ class IndexerServiceArguments:
 
         self.args = parser.parse_args()
 
-        self.solr_api_full_text = HTSolrAPI(HTSolrConnection(IndexerSolrParameters()))
+        self.solr_api_full_text = HTSolrAPI(HTSolrConnection.full_text_indexer())
 
         self.document_local_path = self.args.document_local_path
 

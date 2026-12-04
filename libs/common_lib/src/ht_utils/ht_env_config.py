@@ -1,22 +1,11 @@
-from typing import Annotated
-
 from dotenv import load_dotenv
-from pydantic import AfterValidator, BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv()
 
 
-class SolrConnectionParameters(BaseModel):
-    @staticmethod
-    def remove_empty(value: str | None) -> str | None:
-        return value if value else None
-
-    url: str = Field(min_length=1)
-    username: Annotated[str | None, AfterValidator(remove_empty)] = None
-    password: Annotated[SecretStr | None, AfterValidator(remove_empty)] = None
-
-
+# TODO inherit from BaseSettings
 class MysqlConnectionParameters(BaseModel):
     host: str = Field(min_length=1)
     username: str = Field(min_length=1)
@@ -39,10 +28,6 @@ class HTEnvConfig(BaseSettings):
     sdr_dir: str
 
     mysql_ht_ro: MysqlConnectionParameters
-
-    solr_catalog_ro: SolrConnectionParameters
-    solr_full_text_ro: SolrConnectionParameters
-    solr_full_text_rw: SolrConnectionParameters
 
 
 ht_env_config = HTEnvConfig()

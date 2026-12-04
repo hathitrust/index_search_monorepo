@@ -6,8 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
-from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.text_processor import first_value, list_values
 
 from ht_search.config_files import config_files_path
@@ -109,7 +108,7 @@ class SolrResult:
 class SolrExporter:
     DEFAULT_BATCH_SIZE = 500
 
-    def __init__(self, solr_conn_params: SolrConnectionParameters, env: str):
+    def __init__(self, solr_conn: HTSolrConnection, env: str):
         """Initialize the SolrExporter class
         :param solr_conn_params: Solr url, username & password
         :param env: str, environment. It could be dev or prod
@@ -121,15 +120,7 @@ class SolrExporter:
         # Catalog and FullText Solr clusters.
 
         self.environment = env
-        self.connection = HTSolrConnection(
-            HTSolrParameters(
-                url=solr_conn_params.url,
-                username=solr_conn_params.username,
-                password=None
-                if solr_conn_params.password is None
-                else solr_conn_params.password.get_secret_value(),
-            )
-        )
+        self.connection = solr_conn
 
     def run_cursor_raw(
         self,
@@ -236,7 +227,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     solr_exporter = SolrExporter(
-        ht_env_config.solr_full_text_ro,
+        HTSolrConnection.full_text_search(),
         args.env,
     )
 
