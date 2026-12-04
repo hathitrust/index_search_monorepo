@@ -1,5 +1,7 @@
+from pathlib import Path
 from typing import Annotated, Any
 
+import orjson
 import requests
 from pydantic import AfterValidator, AllowInfNan, Field, PositiveFloat, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,8 +11,9 @@ from ht_utils.ht_logger import get_ht_logger
 
 logger = get_ht_logger(name=__name__)
 
-# Higher than the HTSolrAPI default (10s), which the search and retriever code still use: while
-# uploading a batch, Solr may stop reading for longer than that and the upload is cut.
+# Higher than the HTSolrParameters default (10s), which the search and
+# retriever code still use: while uploading a batch, Solr may stop reading for
+# longer than that and the upload is cut.
 INDEXER_CONNECT_TIMEOUT_SECONDS = 60.0
 
 
@@ -114,3 +117,26 @@ class HTSolrConnection:
 
         response.raise_for_status()
         return response
+
+    def index_documents(
+        self, list_documents: list[dict[str, Any]], solr_url_json: str = "/update/json/docs"
+    ) -> requests.Response:
+        """Send a list of documents to Solr for indexing.
+
+        :raises requests.exceptions.HTTPError: If Solr answers with an error status (4xx or 5xx)
+        :raises requests.exceptions.RequestException: If the request fails (connection, timeout)
+        """
+        return self.post(endpoint=solr_url_json, data=orjson.dumps(list_documents))
+
+    def index_documents_from_file(
+        self, file: Path | str, solr_url_json: str = "/update/json/docs"
+    ) -> requests.Response:
+        """Read a file feed it into SOLR for indexing
+
+        :raises requests.exceptions.HTTPError: If Solr answers with an error status (4xx or 5xx).
+        :raises requests.exceptions.RequestException: If a request fails (connection, timeout)
+        :return: The response
+        """
+        logger.info(f"Indexing {file}")
+        with open(file, "rb") as fh:
+            return self.post(endpoint=solr_url_json, data=fh.read())

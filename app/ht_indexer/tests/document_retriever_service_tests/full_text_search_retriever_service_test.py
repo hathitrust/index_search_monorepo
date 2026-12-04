@@ -737,7 +737,7 @@ class TestRetrieverPublishCounts:
 
 
 class TestRetrieverSolrTimeout:
-    # Infrastructure-free: HTSolrAPI now sends every Catalog request with a timeout, so a slow Solr
+    # Infrastructure-free: HTSolrConnection now sends every request with a timeout, so a slow Solr
     # raises requests.exceptions.Timeout. These tests pin down what the retriever does with it.
 
     def test_retrieve_documents_from_solr_timeout_is_not_swallowed(self) -> None:
