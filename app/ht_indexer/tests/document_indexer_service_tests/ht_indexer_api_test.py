@@ -10,6 +10,7 @@ from ht_indexer_api.ht_indexer_api import HTSolrAPI
 from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 
 
+# TODO move to HTSolrConnection
 class TestHTSolrAPI:
     def test_connection(self) -> None:
         """
@@ -17,7 +18,6 @@ class TestHTSolrAPI:
         so the method's own logic (which URL it hits) actually runs.
         """
         # Arrange
-        # TODO see if it makes sense to pull this out as a fixture?
         solr_conn = MagicMock()
         solr_conn.get_solr_solr_status = MagicMock()
         solr_api = HTSolrAPI(solr_conn)

@@ -111,8 +111,7 @@ class FullTextSearchRetrieverQueueService:
         self,
         queue_settings: QueueSettings,
         solr_conn: HTSolrConnection,
-        # TODO is this ever None in practice? Why?
-        solr_retriever_query_params: dict[str, Any] | None = None,
+        solr_retriever_query_params: dict[str, Any],
     ):
 
         self.solr_retriever_query_params = solr_retriever_query_params
@@ -205,11 +204,6 @@ class FullTextSearchRetrieverQueueService:
         :param solr_query:
         :return: response from Solr
         """
-
-        # TODO validate this at constructor time or via type check? Is allowing
-        # None necessary?
-        if self.solr_retriever_query_params is None:
-            raise RuntimeError("solr_retriever_query_params is required")
 
         chunk_solr_params = copy.deepcopy(self.solr_retriever_query_params)
 

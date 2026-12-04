@@ -106,7 +106,7 @@ def queue_settings() -> QueueSettings:
     )
 
 
-def mock_solr_conn() -> HTSolrConnection:
+def mock_solr_conn() -> MagicMock:
     """Mock solr connection that returns zero documents in response to queries"""
     solr_conn = MagicMock()
     response = MagicMock()
@@ -645,8 +645,6 @@ class TestRetrieverPublishCounts:
             mock_solr_conn(),
             {},
         )
-
-        # TODO what is this doing? Can we put these on the queue or solr?
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
@@ -704,8 +702,8 @@ class TestRetrieverPublishCounts:
         ):
             service.full_text_search_retriever_service([f"mdp.{i}" for i in range(6)], "item")
 
-        # mypy has lost track that solr_conn.query_stream is a mock?
-        assert solr_conn.query_stream.call_count == 2  # the third chunk was never requested
+        # the third chunk was never requested
+        assert solr_conn.query_stream.call_count == 2
         assert error.value.counts == PublishCounts(published=2)
         assert error.value.unprocessed == 4  # 2 left in chunk 2 + chunk 3 (2 ids)
         # The ids of the chunk never started are logged one by one

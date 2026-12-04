@@ -1,7 +1,7 @@
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from ht_full_text_search.ht_full_text_searcher import HTFullTextSearcher
-from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
+from ht_utils.ht_solr import HTSolrConnection
 
 
 class TestRetrieveDocumentsFromFile:
@@ -12,7 +12,7 @@ class TestRetrieveDocumentsFromFile:
     @staticmethod
     def _searcher():
         return HTFullTextSearcher(
-            solr_conn_params=SolrConnectionParameters(url="http://fake-solr"),
+            solr_conn=MagicMock(),
             ht_search_query=None,
             environment="dev",
         )
@@ -55,7 +55,7 @@ class TestRetrieveDocumentsFromFile:
 class TestHTFullTextSearcher:
     def test_search(self, ht_full_text_query):
         searcher = HTFullTextSearcher(
-            solr_conn_params=ht_env_config.solr_full_text_ro,
+            solr_conn=HTSolrConnection.full_text_search(),
             ht_search_query=ht_full_text_query,
         )
         solr_results = searcher.solr_result_query_dict(

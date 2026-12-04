@@ -3,9 +3,8 @@ from collections.abc import Generator
 from typing import Any, cast
 
 import requests
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
+from ht_utils.ht_solr import HTSolrConnection
 
 from ht_search.config_search import add_shards
 from ht_search.ht_query.ht_query import HTSearchQuery
@@ -41,22 +40,14 @@ class HTSearcher:
 
     def __init__(
         self,
-        solr_conn_params: SolrConnectionParameters,
+        solr_conn: HTSolrConnection,
         ht_search_query: HTSearchQuery | None = None,
         environment: str = "dev",
     ):
         self.environment = environment  # Not sure if we need it right now
         self.query_maker = ht_search_query
 
-        self.connection = HTSolrConnection(
-            HTSolrParameters(
-                url=solr_conn_params.url,
-                username=solr_conn_params.username,
-                password=None
-                if solr_conn_params.password is None
-                else solr_conn_params.password.get_secret_value(),
-            )
-        )
+        self.connection = solr_conn
 
     def send_query(self, params: dict[str, Any]) -> requests.Response:
         return self.connection.query_stream(params)
