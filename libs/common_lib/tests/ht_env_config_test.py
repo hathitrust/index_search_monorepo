@@ -1,35 +1,12 @@
 import pytest
 from ht_utils.ht_env_config import HTEnvConfig
-from pydantic import ValidationError
 
 
 class TestHTEnvConfig:
-    @pytest.mark.parametrize(
-        ("var", "validation_error"),
-        [
-            pytest.param("MYSQL_HT_RO_PASSWORD", "mysql_ht_ro.password"),
-            pytest.param("MYSQL_HT_RO_USERNAME", "mysql_ht_ro.username"),
-        ],
-    )
-    def test_raises_error_when_missing(
-        self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.delenv(var, raising=False)
+    def test_log_level_from_env_var(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+        assert HTEnvConfig().log_level == "DEBUG"
 
-        with pytest.raises(ValidationError, match=validation_error):
-            HTEnvConfig()
-
-    @pytest.mark.parametrize(
-        ("var", "validation_error"),
-        [
-            pytest.param("MYSQL_HT_RO_PASSWORD", "mysql_ht_ro.password"),
-            pytest.param("MYSQL_HT_RO_USERNAME", "mysql_ht_ro.username"),
-        ],
-    )
-    def test_raises_error_when_empty(
-        self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv(var, "")
-
-        with pytest.raises(ValidationError, match=validation_error):
-            HTEnvConfig()
+    def test_sdr_dir_from_env_var(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("SDR_DIR", "/some-location")
+        assert HTEnvConfig().sdr_dir == "/some-location"

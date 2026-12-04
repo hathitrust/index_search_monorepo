@@ -8,7 +8,7 @@ from time import sleep
 import requests
 from ht_indexer_api.ht_indexer_api import HTSolrAPI
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
+from ht_utils.ht_solr import HTSolrConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -110,9 +110,7 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    solr_api_full_text = HTSolrAPI(
-        HTSolrConnection(HTSolrParameters(_env_prefix="SOLR_FULL_TEXT_RW"))
-    )
+    solr_api_full_text = HTSolrAPI(HTSolrConnection.full_text_indexer())
 
     document_indexer_service = DocumentIndexerLocalService(solr_api_full_text)
 

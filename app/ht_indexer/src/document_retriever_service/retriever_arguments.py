@@ -6,7 +6,7 @@ import tempfile
 
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import comma_separated_list
 from pydantic import ValidationError
 from pydantic_settings import SettingsConfigDict
@@ -23,6 +23,8 @@ MAX_WORKERS = 20
 class RetrieverQueueSettings(QueueSettings):
     model_config = SettingsConfigDict(
         env_prefix="RABBITMQ_RETRIEVER_",
+        env_file=".env",
+        extra="ignore",
         yaml_file=retriever_config_file_path / "retriever_config.yml",
         yaml_config_section="queue",
     )
@@ -67,7 +69,7 @@ class RetrieverServiceArguments:
             logger.error(f"Invalid queue configuration: {e}")
             sys.exit(1)
 
-        self.solr_catalog_conn = HTSolrConnection(HTSolrParameters(_env_prefix="SOLR_CATALOG_RO_"))
+        self.solr_catalog_conn = HTSolrConnection.catalog_search()
 
         self.solr_retriever_query_params = {"q": "*:*", "rows": SOLR_TOTAL_ROWS, "wt": "json"}
 

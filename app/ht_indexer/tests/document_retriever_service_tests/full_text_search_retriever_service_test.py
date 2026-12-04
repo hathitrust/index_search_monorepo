@@ -118,19 +118,17 @@ def mock_solr_conn() -> MagicMock:
 
 @pytest.fixture
 def get_document_retriever_service(
-    solr_catalog_conn: HTSolrConnection,
     get_retriever_service_solr_query_parameters: dict[str, Any],
     queue_settings: QueueSettings,
 ) -> FullTextSearchRetrieverQueueService:
     """Fixture to create the document retriever service object
-    :param solr_catalog_connection: fixture to get a connection to the catalog solr
     :param get_retriever_service_solr_query_parameters: fixture to get the Solr query parameters
     :param queue_settings: fixture to get the queue configuration
     : return: FullTextSearchRetrieverQueueService object
     """
     return FullTextSearchRetrieverQueueService(
         queue_settings,
-        solr_catalog_conn,
+        HTSolrConnection.catalog_search(),
         get_retriever_service_solr_query_parameters,
     )
 
@@ -267,8 +265,7 @@ class TestFullTextRetrieverService:
     @pytest.mark.integration
     def test_full_text_search_retriever_service(
         self,
-        get_retriever_service_solr_query_parameters: dict[str, Any],
-        solr_catalog_conn: HTSolrConnection,
+        get_document_retriever_service: FullTextSearchRetrieverQueueService,
         queue_settings: QueueSettings,
     ) -> None:
         """Use case: Check if the message is sent to the queue"""
@@ -283,14 +280,8 @@ class TestFullTextRetrieverService:
 
         list_documents = ["nyp.33433082002258", "not_exist_document"]
 
-        document_retriever_service_obj = FullTextSearchRetrieverQueueService(
-            queue_settings,
-            solr_catalog_conn,
-            get_retriever_service_solr_query_parameters,
-        )
-
         # Service to push a message
-        document_retriever_service_obj.full_text_search_retriever_service(list_documents, "item")
+        get_document_retriever_service.full_text_search_retriever_service(list_documents, "item")
 
         # Service to consume the message
         ht_ids = drain_ht_ids(consumer_instance)
