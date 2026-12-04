@@ -6,13 +6,9 @@ import os
 from time import sleep
 
 import requests
-from ht_indexer_api.ht_indexer_api import (
-    DEFAULT_READ_TIMEOUT_SECONDS,
-    HTSolrAPI,
-    positive_seconds,
-)
-from ht_utils.ht_env_config import ht_env_config
+from ht_indexer_api.ht_indexer_api import HTSolrAPI
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 
 logger = get_ht_logger(name=__name__)
 
@@ -112,18 +108,11 @@ def main() -> None:
         default=None,
     )
 
-    parser.add_argument(
-        "--solr_timeout",
-        type=positive_seconds,
-        default=DEFAULT_READ_TIMEOUT_SECONDS,
-        help="Seconds to wait for Solr to send data before a request fails (default: "
-        f"{DEFAULT_READ_TIMEOUT_SECONDS:g}). Requests with commit=true can stay silent while Solr "
-        "commits, so raise it for big files.",
-    )
-
     args = parser.parse_args()
 
-    solr_api_full_text = HTSolrAPI(ht_env_config.solr_full_text_rw, read_timeout=args.solr_timeout)
+    solr_api_full_text = HTSolrAPI(
+        HTSolrConnection(HTSolrParameters(_env_prefix="SOLR_FULL_TEXT_RW"))
+    )
 
     document_indexer_service = DocumentIndexerLocalService(solr_api_full_text)
 

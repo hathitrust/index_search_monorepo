@@ -11,7 +11,7 @@ from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import ht_env_config
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 from pika.adapters.blocking_connection import BlockingChannel
 
 current = os.path.dirname(__file__)
@@ -48,7 +48,7 @@ class QueueTestSettings(QueueSettings):
 
 
 @pytest.fixture
-def get_retriever_service_solr_parameters() -> dict[str, Any]:
+def get_retriever_service_solr_query_parameters() -> dict[str, Any]:
     return {"q": "*:*", "rows": 10, "wt": "json"}
 
 
@@ -79,8 +79,8 @@ def get_item_metadata(
 
 
 @pytest.fixture
-def solr_catalog_url() -> str:
-    return ht_env_config.solr_catalog_ro.url
+def solr_catalog_conn() -> HTSolrConnection:
+    return HTSolrConnection(HTSolrParameters(_env_prefix="solr_catalog_ro_"))
 
 
 @pytest.fixture

@@ -4,10 +4,9 @@ import os
 import sys
 import tempfile
 
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, positive_seconds
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection, HTSolrParameters
 from ht_utils.ht_utils import comma_separated_list
 from pydantic import ValidationError
 from pydantic_settings import SettingsConfigDict
@@ -51,14 +50,6 @@ class RetrieverServiceArguments:
             action="store_true",
             default=False,
         )
-        parser.add_argument(
-            "--solr_timeout",
-            type=positive_seconds,
-            default=DEFAULT_READ_TIMEOUT_SECONDS,
-            help="Seconds to wait for the Catalog Solr to send data before a request fails "
-            f"(default: {DEFAULT_READ_TIMEOUT_SECONDS:g}). It is the longest silence allowed "
-            "between bytes from Solr, not a limit on the whole request.",
-        )
 
         self.args = parser.parse_args(argv)
 
@@ -69,7 +60,6 @@ class RetrieverServiceArguments:
 
         self.list_documents = self.args.list_documents
         self.query_field = self.args.query_field
-        self.solr_timeout = self.args.solr_timeout
 
         try:
             self.queue_settings = RetrieverQueueSettings()
@@ -77,7 +67,7 @@ class RetrieverServiceArguments:
             logger.error(f"Invalid queue configuration: {e}")
             sys.exit(1)
 
-        self.solr_catalog_conn_params = ht_env_config.solr_catalog_ro
+        self.solr_catalog_conn = HTSolrConnection(HTSolrParameters(_env_prefix="SOLR_CATALOG_RO_"))
 
         self.solr_retriever_query_params = {"q": "*:*", "rows": SOLR_TOTAL_ROWS, "wt": "json"}
 

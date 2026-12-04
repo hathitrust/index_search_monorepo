@@ -10,11 +10,10 @@ from typing import Any
 
 import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, HTSolrAPI
 from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import (
     get_error_message_by_document,
     get_general_error_message,
@@ -96,6 +95,7 @@ class ChunkMetadata:
     failed: dict[str, str] = field(default_factory=dict)  # ht_id -> error message
 
 
+# TODO consider renaming? DocumentRetrieverQueueService? CatalogRetrieverQueueService?
 class FullTextSearchRetrieverQueueService:
     """
     This class is responsible to retrieve the documents from the Catalog and generate the full text search entry
@@ -110,14 +110,13 @@ class FullTextSearchRetrieverQueueService:
     def __init__(
         self,
         queue_settings: QueueSettings,
-        solr_conn_params: SolrConnectionParameters,
+        solr_conn: HTSolrConnection,
+        # TODO is this ever None in practice? Why?
         solr_retriever_query_params: dict[str, Any] | None = None,
-        solr_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
     ):
 
-        # TODO provide HTSolrConnection at constructor time?
-        self.solr_retriever = HTSolrAPI(solr_conn_params, read_timeout=solr_timeout)
         self.solr_retriever_query_params = solr_retriever_query_params
+        self.solr_connection = solr_conn
 
         # Queue configuration
         self.queue_settings = queue_settings
@@ -216,15 +215,11 @@ class FullTextSearchRetrieverQueueService:
 
         chunk_solr_params["fq"] = solr_query
 
-        response = self.solr_retriever.send_solr_request(
-            endpoint="query", solr_params=chunk_solr_params
-        )
-        if response.status_code != 200:
-            logger.error(f"Error {response.status_code} in query: {solr_query}")
-            raise requests.exceptions.RequestException(
-                f"Error {response.status_code} in query: {solr_query}"
-            )
-        return response
+        try:
+            return self.solr_connection.query_stream(chunk_solr_params)
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Error in query: {e}")
+            raise e
 
     @staticmethod
     def generate_chunk_metadata(
@@ -459,9 +454,8 @@ def main() -> None:
 
     document_retriever_service = FullTextSearchRetrieverQueueService(
         init_args_obj.queue_settings,
-        init_args_obj.solr_catalog_conn_params,
+        init_args_obj.solr_catalog_conn,
         init_args_obj.solr_retriever_query_params,
-        init_args_obj.solr_timeout,
     )
 
     by_field = init_args_obj.query_field
