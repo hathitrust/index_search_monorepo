@@ -1,13 +1,12 @@
 import time
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import requests
 from document_indexer_service.document_indexer_service import DocumentIndexerQueueService
 from ht_indexer_api.ht_indexer_api import HTSolrAPI
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.testing import assert_log_entry, capture_logs, find_log_entry
 
@@ -36,7 +35,7 @@ class FakeHTSolrAPI(HTSolrAPI):
         *answers: int | Exception,
         bad_document: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
-        super().__init__(SolrConnectionParameters(url="http://fake-solr:8983/solr/core-x/"))
+        super().__init__(MagicMock())
         self.answers: list[int | Exception] = list(answers) or [200]
         self.bad_document = bad_document
         self.requests: list[list[dict[str, Any]]] = []
@@ -46,7 +45,7 @@ class FakeHTSolrAPI(HTSolrAPI):
         return len(self.requests)
 
     def index_documents(
-        self, list_documents: list[dict[str, Any]], solr_url_json: str = "update/json/docs"
+        self, list_documents: list[dict[str, Any]], solr_url_json: str = "/update/json/docs"
     ) -> requests.Response:
         # A copy: the service empties its batch list after it is done
         self.requests.append(list(list_documents))
@@ -59,7 +58,7 @@ class FakeHTSolrAPI(HTSolrAPI):
             raise answer
         response = requests.Response()
         response.status_code = answer
-        response.url = f"{self.url}{solr_url_json}"
+        response.url = f"http://solr{solr_url_json}"
         response.raise_for_status()
         return response
 
@@ -230,12 +229,15 @@ def test_process_batch_with_the_real_solr_client_keeps_messages_when_solr_answer
     """FakeHTSolrAPI copies the raise of HTSolrAPI.index_documents. This one uses the real
     client, so the two stay in line: if the real client stopped raising on an error status, a
     503 would be acked and the messages lost."""
-    answer = requests.Response()
-    answer.status_code = 503
-    service, channel = _make_service(HTSolrAPI(SolrConnectionParameters(url="http://solr/")))
 
-    with patch("ht_indexer_api.ht_indexer_api.requests.post", return_value=answer):
-        result = service.process_batch(_batch(), [10, 11])
+    # Make the HTSolrConnection raise a 503 error when we try to post
+    response = requests.Response()
+    response.status_code = 503
+    solr_conn = MagicMock()
+    solr_conn.post = MagicMock(side_effect=requests.exceptions.HTTPError("503", response=response))
+    service, channel = _make_service(HTSolrAPI(solr_conn))
+
+    result = service.process_batch(_batch(), [10, 11])
 
     assert result is False
     assert channel.basic_ack.call_count == 0

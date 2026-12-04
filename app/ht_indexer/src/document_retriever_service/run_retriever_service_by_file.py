@@ -9,10 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 from document_retriever_service.full_text_search_retriever_service import (
     FullTextSearchRetrieverQueueService,
@@ -100,33 +99,27 @@ def log_summary(summary: ByFileSummary) -> None:
     )
 
 
-# TODO when we change retriever arguments to use pydantic -- accept
-# retriever arguments directly rather than unpacked things. May also relate to
-# refactoring in ETT-1981 about what constructs connections, HTEnvConfig
-# refactoring for solr credentials, etc.
 def retrieve_documents_by_file(
     queue_settings: QueueSettings,
     query_field: str,
-    solr_conn_params: SolrConnectionParameters,
+    solr_conn: HTSolrConnection,
     solr_retriever_query_params: dict[str, Any],
     input_documents_file: str | Path,
     status_file: str | Path,
     parallelize: bool,
     max_workers: int,
-    solr_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
 ) -> ByFileSummary:
     """This method is used to retrieve the documents from the Catalog and generate the full-text search entry.
     The list of documents to index is extracted from a file.
 
     :param queue_settings: The object with the queue parameters
     :param query_field: The field to use in the query
-    :param solr_conn_params: URL, username, and password for solr
+    :param solr_conn: Connection to catalog solr
     :param solr_retriever_query_params: The query parameters to use in the Solr query
     :param input_documents_file: The file containing the list of documents to process
     :param status_file: The file to store the status of the documents
     :param parallelize: If True, the processing will be done in parallel
     :param max_workers: The maximum number of workers to use in parallel processing
-    :param solr_timeout: Seconds to wait for Solr to send data before a request fails
     :return: the run summary, also logged as one line
     """
 
@@ -136,9 +129,8 @@ def retrieve_documents_by_file(
 
     document_retriever_service = FullTextSearchRetrieverQueueService(
         queue_settings,
-        solr_conn_params,
+        solr_conn,
         solr_retriever_query_params,
-        solr_timeout,
     )
 
     ids_file = read_ids_from_file(input_documents_file, query_field)
@@ -227,13 +219,12 @@ def main() -> None:
     summary = retrieve_documents_by_file(
         init_args_obj.queue_settings,
         init_args_obj.query_field,
-        init_args_obj.solr_catalog_conn_params,
+        init_args_obj.solr_catalog_conn,
         init_args_obj.solr_retriever_query_params,
         init_args_obj.input_documents_file,
         init_args_obj.status_file,
         init_args_obj.parallelize,
         init_args_obj.max_workers,
-        init_args_obj.solr_timeout,
     )
     # Logs are the only record of failed items, so exit non-zero to let the caller know
     if summary.errors > 0:

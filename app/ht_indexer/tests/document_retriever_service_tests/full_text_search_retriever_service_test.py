@@ -27,14 +27,12 @@ from document_retriever_service.full_text_search_retriever_service import (
 )
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS
 from ht_queue_service.queue_producer import PublishConnectionError
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.query_maker import make_solr_term_query
 from ht_utils.testing import assert_log_entry, capture_logs
-from pydantic import SecretStr
 
 logger = get_ht_logger(name=__name__)
 
@@ -108,31 +106,32 @@ def queue_settings() -> QueueSettings:
     )
 
 
-def solr_conn_params() -> SolrConnectionParameters:
-    """Mock solr connection parameters when we just need a value, but aren't going to connect"""
-    return SolrConnectionParameters(
-        url="http://solr", username="solr_user", password="solr_password"
-    )
+def mock_solr_conn() -> HTSolrConnection:
+    """Mock solr connection that returns zero documents in response to queries"""
+    solr_conn = MagicMock()
+    response = MagicMock()
+    response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+    solr_conn.query_stream.return_value = response
+
+    return solr_conn
 
 
 @pytest.fixture
 def get_document_retriever_service(
-    solr_catalog_url: str,
-    get_retriever_service_solr_parameters: dict[str, Any],
+    solr_catalog_conn: HTSolrConnection,
+    get_retriever_service_solr_query_parameters: dict[str, Any],
     queue_settings: QueueSettings,
 ) -> FullTextSearchRetrieverQueueService:
     """Fixture to create the document retriever service object
-    :param solr_catalog_url: fixture to get the Solr URL
-    :param get_retriever_service_solr_parameters: fixture to get the Solr parameters
+    :param solr_catalog_connection: fixture to get a connection to the catalog solr
+    :param get_retriever_service_solr_query_parameters: fixture to get the Solr query parameters
     :param queue_settings: fixture to get the queue configuration
     : return: FullTextSearchRetrieverQueueService object
     """
     return FullTextSearchRetrieverQueueService(
         queue_settings,
-        SolrConnectionParameters(
-            url=solr_catalog_url, username="solr_user", password="solr_password"
-        ),
-        get_retriever_service_solr_parameters,
+        solr_catalog_conn,
+        get_retriever_service_solr_query_parameters,
     )
 
 
@@ -251,54 +250,25 @@ class TestFullTextRetrieverService:
             sorted(chunk_metadata.failed),
         ) == expected
 
-    def test_retriever_arguments_catalog_credentials_set_used_for_solr(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # Arrange
-        monkeypatch.setattr(ht_env_config.solr_catalog_ro, "username", "catalog-user")
-        monkeypatch.setattr(ht_env_config.solr_catalog_ro, "password", SecretStr("catalog-pass"))
-
-        # Act
-        args = RetrieverServiceArguments(argparse.ArgumentParser(), argv=[])
-
-        # Assert
-        assert args.solr_catalog_conn_params.password is not None
-        assert (
-            args.solr_catalog_conn_params.username,
-            args.solr_catalog_conn_params.password.get_secret_value(),
-        ) == ("catalog-user", "catalog-pass")
-
     def test_retriever_arguments_solr_timeout_defaults_to_the_htsolrapi_default(self) -> None:
         args = RetrieverServiceArguments(argparse.ArgumentParser(), argv=[])
 
-        assert args.solr_timeout == DEFAULT_READ_TIMEOUT_SECONDS
+        # default value
+        assert args.solr_catalog_conn.timeout[1] == 120.0
 
-    def test_retriever_arguments_solr_timeout_on_the_command_line(self) -> None:
-        args = RetrieverServiceArguments(
-            argparse.ArgumentParser(), argv=["--solr_timeout", "300.5"]
-        )
+    def test_retriever_arguments_solr_timeout_on_the_command_line(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SOLR_CATALOG_RO_READ_TIMEOUT", "300.5")
+        args = RetrieverServiceArguments(argparse.ArgumentParser(), argv=[])
 
-        assert args.solr_timeout == 300.5
-
-    # FIXME test will probably go away - we'll provide a solr connection that
-    # already has the timeout, not the reponsibility of
-    # FullTextRetrieverService to provide
-    def test_service_gives_the_solr_timeout_to_the_catalog_client(self) -> None:
-        solr_params = solr_conn_params()
-        with (
-            patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI") as mock_solr_api,
-        ):
-            FullTextSearchRetrieverQueueService(MagicMock(), solr_params, {}, solr_timeout=300)
-
-            mock_solr_api.assert_called_once_with(solr_params, read_timeout=300)
+        assert args.solr_catalog_conn.timeout[1] == 300.5
 
     @pytest.mark.integration
     def test_full_text_search_retriever_service(
         self,
-        get_retriever_service_solr_parameters: dict[str, Any],
-        solr_catalog_url: str,
+        get_retriever_service_solr_query_parameters: dict[str, Any],
+        solr_catalog_conn: HTSolrConnection,
         queue_settings: QueueSettings,
     ) -> None:
         """Use case: Check if the message is sent to the queue"""
@@ -315,10 +285,8 @@ class TestFullTextRetrieverService:
 
         document_retriever_service_obj = FullTextSearchRetrieverQueueService(
             queue_settings,
-            SolrConnectionParameters(
-                url=solr_catalog_url, username="solr_user", password="solr_password"
-            ),
-            get_retriever_service_solr_parameters,
+            solr_catalog_conn,
+            get_retriever_service_solr_query_parameters,
         )
 
         # Service to push a message
@@ -373,56 +341,30 @@ class TestFullTextRetrieverService:
 
         assert output.get("response").get("numFound") == 0
 
-    @pytest.mark.integration
-    def test_solr_is_not_working(
+    def test_reraises_exception_from_solr(
         self,
-        get_retriever_service_solr_parameters: dict[str, Any],
+        get_retriever_service_solr_query_parameters: dict[str, Any],
     ) -> None:
-        """Use case: retrieve_documents_from_solr raises when Solr is unreachable
-
-        retrieve_documents_from_solr builds its request URL from self.solr_host, not from
-        the solr_retriever argument's own URL (that's only used for its .send_solr_request()
-        method and .auth), so the service under test needs to be the one pointed at the fake
-        core, not just the HTSolrAPI client passed to it.
-        """
+        """Use case: retrieve_documents_from_solr re-raises exception when solr connection raises"""
 
         list_documents = ["nyp.33433082002258"]
 
         query = make_solr_term_query(list_documents, by_field="item")
 
+        solr_conn = MagicMock()
+        solr_conn.query_stream = MagicMock()
+        solr_conn.query_stream.side_effect = requests.exceptions.RequestException(
+            "mocked exception"
+        )
+
         broken_solr_service = FullTextSearchRetrieverQueueService(
             queue_settings=MagicMock(),
-            solr_conn_params=SolrConnectionParameters(url=FAKE_CATALOG_URL),
-            solr_retriever_query_params=get_retriever_service_solr_parameters,
+            solr_conn=solr_conn,
+            solr_retriever_query_params=get_retriever_service_solr_query_parameters,
         )
 
         with pytest.raises(requests.exceptions.RequestException):
             broken_solr_service.retrieve_documents_from_solr(query)
-
-    @pytest.mark.parametrize(
-        "solr_host",
-        [
-            pytest.param(FAKE_CATALOG_URL, id="without-trailing-slash"),
-            pytest.param(f"{FAKE_CATALOG_URL}/", id="with-trailing-slash"),
-        ],
-    )
-    def test_retrieve_documents_from_solr_request_url_has_single_slash_before_query(
-        self, solr_host: str
-    ) -> None:
-        """Use case: solr_host with trailing and without slash is handled correctly"""
-        service = FullTextSearchRetrieverQueueService(
-            queue_settings=MagicMock(),
-            solr_conn_params=SolrConnectionParameters(url=solr_host),
-            solr_retriever_query_params={},
-        )
-        solr_retriever = MagicMock()
-        solr_retriever.send_solr_request.return_value.status_code = 200
-        # TODO: or inject this at initialization time?
-        service.solr_retriever = solr_retriever
-
-        service.retrieve_documents_from_solr("id:1")
-
-        assert solr_retriever.send_solr_request.call_args.kwargs["endpoint"] == "query"
 
 
 MAIN_HT_ID = "mdp.39015078560292"
@@ -572,13 +514,10 @@ class TestRetrieverLoopMissingHtIdsCheck:
     # checks when the loop runs the "not found in Catalog" check.
     @staticmethod
     def _run_loop(by_field: str) -> MagicMock:
-        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn_params(), {})
-        response = MagicMock()
-        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+
+        service = FullTextSearchRetrieverQueueService(MagicMock(), mock_solr_conn(), {})
         with (
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI"),
-            patch.object(service, "retrieve_documents_from_solr", return_value=response),
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
@@ -703,17 +642,14 @@ class TestRetrieverPublishCounts:
     def test_full_text_search_retriever_service_two_chunks_returns_summed_counts(self) -> None:
         service = FullTextSearchRetrieverQueueService(
             MagicMock(),
-            solr_conn_params(),
+            mock_solr_conn(),
             {},
         )
-        # Patch the retrieve_documents_from_solr method to return a mock response with no documents
-        response = MagicMock()
-        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+
+        # TODO what is this doing? Can we put these on the queue or solr?
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI"),
-            patch.object(service, "retrieve_documents_from_solr", return_value=response),
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
@@ -740,14 +676,11 @@ class TestRetrieverPublishCounts:
     ) -> None:
         """Chunk 1 is published, chunk 2 loses the connection: chunk 3 must not query Solr, and
         its ids are counted as unprocessed along with the rest of chunk 2."""
-        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn_params(), {})
-        response = MagicMock()
-        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+        solr_conn = mock_solr_conn()
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {})
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 2),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI"),
-            patch.object(service, "retrieve_documents_from_solr", return_value=response) as solr,
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
@@ -771,7 +704,8 @@ class TestRetrieverPublishCounts:
         ):
             service.full_text_search_retriever_service([f"mdp.{i}" for i in range(6)], "item")
 
-        assert solr.call_count == 2  # the third chunk was never requested
+        # mypy has lost track that solr_conn.query_stream is a mock?
+        assert solr_conn.query_stream.call_count == 2  # the third chunk was never requested
         assert error.value.counts == PublishCounts(published=2)
         assert error.value.unprocessed == 4  # 2 left in chunk 2 + chunk 3 (2 ids)
         # The ids of the chunk never started are logged one by one
@@ -784,13 +718,9 @@ class TestRetrieverPublishCounts:
         self,
     ) -> None:
         # mdp.2's metadata failed and mdp.3 is not in Catalog: neither is published, both counted.
-        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn_params(), {})
-        response = MagicMock()
-        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+        service = FullTextSearchRetrieverQueueService(MagicMock(), mock_solr_conn(), {})
         with (
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI"),
-            patch.object(service, "retrieve_documents_from_solr", return_value=response),
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
@@ -821,16 +751,10 @@ class TestRetrieverSolrTimeout:
     # Infrastructure-free: HTSolrAPI now sends every Catalog request with a timeout, so a slow Solr
     # raises requests.exceptions.Timeout. These tests pin down what the retriever does with it.
 
-    @staticmethod
-    def _service() -> FullTextSearchRetrieverQueueService:
-        return FullTextSearchRetrieverQueueService(MagicMock(), solr_conn_params(), {"q": "*:*"})
-
     def test_retrieve_documents_from_solr_timeout_is_not_swallowed(self) -> None:
-        solr_retriever = MagicMock()
-        solr_retriever.send_solr_request.side_effect = requests.exceptions.ReadTimeout("slow")
-        service = self._service()
-        # TODO: or inject this at initialization time?
-        service.solr_retriever = solr_retriever
+        solr_conn = MagicMock()
+        solr_conn.query_stream = MagicMock(side_effect=requests.exceptions.ReadTimeout("slow"))
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {"q": "*:*"})
 
         with pytest.raises(requests.exceptions.Timeout):
             service.retrieve_documents_from_solr("ht_id:mdp.1")
@@ -838,18 +762,17 @@ class TestRetrieverSolrTimeout:
     def test_sequential_run_timeout_stops_the_run_after_publishing_earlier_chunks(self) -> None:
         # Chunk 1 is published, chunk 2 times out: the error escapes, so chunk 3 is never tried.
         # The error carries chunk 1's counts and the 2 ids (chunks 2 and 3) left unprocessed.
-        service = self._service()
+        solr_conn = MagicMock()
         response = MagicMock()
         response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+        solr_conn.query_stream = MagicMock(
+            side_effect=[response, requests.exceptions.ReadTimeout("slow"), response]
+        )
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {"q": "*:*"})
+
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
-            patch.object(retriever_service_module, "HTSolrAPI"),
-            patch.object(
-                service,
-                "retrieve_documents_from_solr",
-                side_effect=[response, requests.exceptions.ReadTimeout("slow"), response],
-            ) as mock_retrieve,
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
@@ -870,7 +793,7 @@ class TestRetrieverSolrTimeout:
         assert isinstance(error.value.__cause__, requests.exceptions.Timeout)
         assert error.value.counts == retriever_service_module.PublishCounts(published=1)
         assert error.value.unprocessed == 2
-        assert mock_retrieve.call_count == 2
+        assert solr_conn.query_stream.call_count == 2
         assert mock_pub.call_count == 1
 
     def test_run_retriever_service_threads_timeout_counts_only_unprocessed_ids_as_failed(
