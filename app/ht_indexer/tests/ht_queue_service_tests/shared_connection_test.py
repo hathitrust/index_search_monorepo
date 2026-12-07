@@ -31,6 +31,7 @@ class TestSharedConnection:
         ]
         assert consumer_channel is not producer_channel
 
+
 @pytest.mark.integration
 class TestSharedConnectionIdle:
     """The generator's case: the producer is idle for longer than the heartbeat timeout.
