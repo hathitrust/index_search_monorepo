@@ -1,5 +1,6 @@
 import json
 from collections import defaultdict
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -111,15 +112,16 @@ def list_messages() -> list[dict[str, Any]]:
 
 
 class TestHTMultipleQueueConsumer:
-    def test_start_consuming_false_on_failure(self, one_message: dict[str, Any]) -> None:
+    def test_start_consuming_false_on_failure(
+        self, one_message: dict[str, Any], make_producer: Callable[..., QueueProducer]
+    ) -> None:
         """Verify that `start_consuming` returns False on error"""
         queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
 
         # Boilerplate setup: create producer and publish one message
-        producer_instance = QueueProducer(queue_settings)
-        ensure_queue_ready_and_purged(producer_instance)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
+
         producer_instance.publish_messages(one_message)
-        close_channel_and_connection(producer_instance)
 
         # Create our failing consumer instance
         multiple_consumer_instance = TestStartConsumingFail(queue_settings)
@@ -135,7 +137,9 @@ class TestHTMultipleQueueConsumer:
             )
         close_channel_and_connection(multiple_consumer_instance)
 
-    def test_queue_consume_message(self, one_message: dict[str, Any]) -> None:
+    def test_queue_consume_message(
+        self, one_message: dict[str, Any], make_producer: Callable[..., QueueProducer]
+    ) -> None:
         """Test for consuming a message from the queue
         One message is published and consumed, then at the end of the test the queue is empty
         """
@@ -143,14 +147,10 @@ class TestHTMultipleQueueConsumer:
         queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
 
         # Create a producer instance to publish the message
-        producer_instance = QueueProducer(queue_settings)
-        ensure_queue_ready_and_purged(producer_instance)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         # Publish the message to the queue
         producer_instance.publish_messages(one_message)
-
-        logger.info("Closing the producer channel and connection after publishing the message")
-        close_channel_and_connection(producer_instance)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
@@ -195,7 +195,9 @@ class TestHTMultipleQueueConsumer:
         logger.info("Closing the channel and connection for the consumer instance")
         close_channel_and_connection(multiple_consumer_instance)
 
-    def test_queue_requeue_message_requeue_false(self, list_messages: list[dict[str, Any]]) -> None:
+    def test_queue_requeue_message_requeue_false(
+        self, list_messages: list[dict[str, Any]], make_producer: Callable[..., QueueProducer]
+    ) -> None:
         """Test for re-queueing a message from the queue, an error is raised, and all the 10 messages is routed
         to the dead letter queue and discarded from the main queue
         """
@@ -204,7 +206,7 @@ class TestHTMultipleQueueConsumer:
         )
 
         # Create a producer instance to publish the message
-        producer_instance = QueueProducer(queue_settings)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
@@ -223,10 +225,6 @@ class TestHTMultipleQueueConsumer:
         for message in list_messages:
             # Publish the message
             producer_instance.publish_messages(message)
-
-        # Close the producer channel after publishing all messages
-        logger.info("Closing the producer channel and connection after publishing all messages")
-        close_channel_and_connection(producer_instance)
 
         # Start consuming messages from the main queue
         logger.info(
@@ -283,7 +281,9 @@ class TestHTMultipleQueueConsumer:
         logger.info("Closing the channel and connection for the main queue")
         close_channel_and_connection(multiple_consumer_instance)
 
-    def test_queue_requeue_message_requeue_true(self, list_messages: list[dict[str, Any]]) -> None:
+    def test_queue_requeue_message_requeue_true(
+        self, list_messages: list[dict[str, Any]], make_producer: Callable[..., QueueProducer]
+    ) -> None:
         """Test for re-queueing a message from the queue, an error is raised, and instead of routing the message
         to the dead letter queue, it is requeue to the main queue
         """
@@ -292,8 +292,7 @@ class TestHTMultipleQueueConsumer:
         )
 
         # Create a producer instance to publish the message
-        producer_instance = QueueProducer(queue_settings)
-        ensure_queue_ready_and_purged(producer_instance)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         # Create a consumer instance to consume the message
         max_redelivery = 3
@@ -310,10 +309,6 @@ class TestHTMultipleQueueConsumer:
         for message in list_messages:
             # Publish the message
             producer_instance.publish_messages(message)
-
-        # Close the producer channel after publishing all messages
-        logger.info("Closing the producer channel and connection after publishing all messages")
-        close_channel_and_connection(producer_instance)
 
         logger.info(
             f"Starting to consume messages from the queue: {multiple_consumer_instance.queue_manager.queue_name}"

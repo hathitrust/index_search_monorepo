@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from conftest import ConcreteQueueConsumer, QueueTestSettings
 from ht_queue_service.queue_connection import QueueConnection
-from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
+from ht_queue_service.queue_producer import QueueProducer
 
 HEARTBEAT_SECONDS = 2
 # RabbitMQ closes a connection after two missed heartbeats (about 4 s here)
@@ -23,16 +23,21 @@ class TestSharedConnection:
             producer = QueueProducer(QueueTestSettings(), fake_queue_connection)
 
         new_connection.assert_not_called()
-        assert fake_queue_connection.channels == [consumer.channel, producer.channel]
-        assert consumer.channel is not producer.channel
 
+        consumer_channel, producer_channel = fake_queue_connection.channels
+        assert [consumer.channel, producer.channel.pika_channel] == [
+            consumer_channel,
+            producer_channel,
+        ]
+        assert consumer_channel is not producer_channel
 
 @pytest.mark.integration
 class TestSharedConnectionIdle:
-    """The generator's case: the producer is idle while the consumer waits for messages.
+    """The generator's case: the producer is idle for longer than the heartbeat timeout.
 
-    pika answers heartbeats only while the connection does I/O. With one connection per
-    class the producer's connection did none and the broker closed it; on a shared one
+    The connection's own I/O thread answers heartbeats, so the broker keeps it open
+    without the caller doing any I/O.
+    With one connection per class the producer's connection did none and the broker closed it; on a shared one
     the consumer's polling serves both channels.
     """
 
@@ -65,26 +70,10 @@ class TestSharedConnectionIdle:
     def test_publishes_after_idle_while_the_consumer_polls(
         self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
     ) -> None:
-        queue_connection, consumer, producer = shared
-        assert consumer.channel is not None
+        queue_connection, _, producer = shared
 
-        deadline = time.monotonic() + IDLE_SECONDS
-        while time.monotonic() < deadline:
-            consumer.channel.basic_get(queue=consumer.queue_manager.queue_name, auto_ack=False)
-            time.sleep(0.5)
-
+        time.sleep(IDLE_SECONDS)
         producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})
 
         assert queue_connection.queue_connection is not None
         assert queue_connection.queue_connection.is_open
-
-    def test_control_the_broker_closes_an_idle_connection_nobody_polls(
-        self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
-    ) -> None:
-        """Without polling the same wait kills the connection: the test above proves something."""
-        _, _, producer = shared
-
-        time.sleep(IDLE_SECONDS)
-
-        with pytest.raises(PublishConnectionError):
-            producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})

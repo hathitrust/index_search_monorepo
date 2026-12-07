@@ -1,8 +1,9 @@
 import json
 import os
 import uuid
+from collections.abc import Callable, Generator
 from typing import Any, Protocol
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
@@ -10,6 +11,7 @@ from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
+from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import ht_env_config
 from pika.adapters.blocking_connection import BlockingChannel
@@ -45,6 +47,52 @@ class QueueTestSettings(QueueSettings):
     connection_timeout: int = 10
     retry_interval: int = 5
     shutdown_on_empty_queue: bool = False
+
+
+@pytest.fixture
+def queue_settings() -> QueueTestSettings:
+    return QueueTestSettings(
+        rabbitmq_ht_indexer_host="rabbitmq.test",
+        rabbitmq_ht_indexer_username="test",
+        rabbitmq_ht_indexer_password="test",
+    )
+
+
+@pytest.fixture
+def make_queue_connection() -> Generator[Callable[[QueueTestSettings], QueueConnection]]:
+    connections: list[QueueConnection] = []
+
+    def make(settings: QueueTestSettings) -> QueueConnection:
+        connection = QueueConnection(settings)
+        connections.append(connection)
+        return connection
+
+    yield make
+
+    for connection in connections:
+        connection.close()
+
+
+@pytest.fixture
+def fake_pika_connection() -> Generator[MagicMock]:
+    """Fake the connection boundary: QueueConnection and QueueProducer run for real."""
+    with patch("ht_queue_service.queue_connection.Connection") as pika_connection:
+        pika_connection.return_value.is_closed = False
+        yield pika_connection
+
+
+@pytest.fixture
+def make_producer(
+    make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
+) -> Callable[..., QueueProducer]:
+    def make(**overrides: Any) -> QueueProducer:  # Any: forwards arbitrary QueueParams overrides
+        settings = QueueTestSettings(**overrides)
+        connection = make_queue_connection(settings)
+        producer = QueueProducer(settings, queue_connection=connection)
+        producer.channel.pika_channel.queue_purge(producer.queue_manager.queue_name)
+        return producer
+
+    return make
 
 
 @pytest.fixture
@@ -99,6 +147,8 @@ def fake_queue_connection() -> MagicMock:
 
     queue_connection.queue_connection = MagicMock(is_closed=False)
     queue_connection.queue_connection.channel.side_effect = new_channel
+    queue_connection.channel.side_effect = new_channel
+
     return queue_connection
 
 

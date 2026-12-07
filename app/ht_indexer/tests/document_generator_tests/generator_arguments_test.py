@@ -1,11 +1,20 @@
 import argparse
 import sys
-from unittest.mock import patch
+from collections.abc import Generator
+from unittest.mock import MagicMock, patch
 
 import pytest
 from document_generator.generator_arguments import GeneratorServiceArguments
+from ht_queue_service.queue_producer import QueueProducer
 
 SOLR_URL = "http://solr-lss-dev:8983/solr/core-x/"
+
+
+@pytest.fixture
+def mock_external_services(fake_pika_connection: MagicMock) -> Generator[MagicMock]:
+    """Fake only RabbitMQ and MySQL: the arguments, QueueConnection and QueueProducer run for real."""
+    with patch.object(GeneratorServiceArguments, "get_db_conn"):
+        yield fake_pika_connection
 
 
 def _arguments(monkeypatch: pytest.MonkeyPatch, *extra: str) -> GeneratorServiceArguments:
@@ -14,9 +23,7 @@ def _arguments(monkeypatch: pytest.MonkeyPatch, *extra: str) -> GeneratorService
     return GeneratorServiceArguments(argparse.ArgumentParser())
 
 
-def test_accepts_args(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_accepts_args(monkeypatch: pytest.MonkeyPatch, mock_external_services: MagicMock) -> None:
     arguments = _arguments(
         monkeypatch,
         "--document_repository",
@@ -29,16 +36,17 @@ def test_accepts_args(
     assert arguments.document_repository == "pairtree"
     assert arguments.document_local_path == "/path/to/documents"
     assert arguments.tgt_local
+    assert arguments.tgt_queue_producer is None
+    mock_external_services.assert_not_called()  # a local target needs no queue connection
 
 
-def test_default_args(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_default_args(monkeypatch: pytest.MonkeyPatch, mock_external_services: MagicMock) -> None:
     arguments = _arguments(monkeypatch)
 
     assert arguments.document_repository == "local"
     assert arguments.document_local_path is None
     assert not arguments.tgt_local
+    assert isinstance(arguments.tgt_queue_producer, QueueProducer)
 
 
 def test_producer_uses_the_shared_connection(monkeypatch: pytest.MonkeyPatch) -> None:

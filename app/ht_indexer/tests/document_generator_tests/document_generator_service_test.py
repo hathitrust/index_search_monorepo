@@ -1,6 +1,6 @@
 import contextlib
-from typing import Any
-from unittest.mock import MagicMock, Mock, patch
+from typing import Any, cast
+from unittest.mock import ANY, MagicMock, Mock, call, patch
 
 import pytest
 import sqlalchemy.exc
@@ -32,6 +32,7 @@ def _make_service_with_mocks(db_conn: Mock) -> DocumentGeneratorService:
 
 
 VALID_MESSAGE: dict[str, Any] = {"ht_id": "mdp.39015078560292"}
+GENERATED_DOCUMENT: dict[str, Any] = {"id": "mdp.39015078560292"}
 
 
 @pytest.fixture
@@ -49,13 +50,18 @@ class TestDocumentGeneratorService:
         return service, db_conn
 
     @pytest.mark.parametrize(
-        ("failing_method", "error", "expects_ack"),
+        ("failing_method", "error", "expected_calls"),
         [
-            pytest.param(None, None, True, id="success-acks-message"),
+            pytest.param(
+                None,
+                None,
+                [call.publish_messages(GENERATED_DOCUMENT), call.positive_acknowledge(ANY, 1)],
+                id="success-acks-after-publish-returns",
+            ),
             pytest.param(
                 "generate_full_text_entry",
                 FileNotFoundError("zip not found"),
-                False,
+                [call.reject_message(ANY, 1)],
                 id="failure-rejects-message",
             ),
         ],
@@ -64,31 +70,28 @@ class TestDocumentGeneratorService:
         self,
         failing_method: str | None,
         error: Exception | None,
-        expects_ack: bool,
+        expected_calls: list[Any],  # Any: unittest.mock's _Call is private
     ) -> None:
         service, _ = self._make_service()
         message = {"ht_id": "mdp.39015078560292"}
+        producer = cast(Mock, service.tgt_queue_producer)  # also records ack and reject, in order
         with (
             patch.object(
                 service,
                 "generate_full_text_entry",
-                return_value={"id": "mdp.39015078560292"},
+                return_value=GENERATED_DOCUMENT,
             ),
-            patch.object(service, "publish_document"),
             patch.object(service, failing_method, side_effect=error)
             if failing_method
             else contextlib.nullcontext(),
             patch.object(service, "positive_acknowledge") as ack,
             patch.object(service, "reject_message") as reject,
         ):
+            producer.attach_mock(ack, "positive_acknowledge")
+            producer.attach_mock(reject, "reject_message")
             service.generate_document(message, delivery_tag=1)
 
-        if expects_ack:
-            ack.assert_called_once()
-            reject.assert_not_called()
-        else:
-            reject.assert_called_once()
-            ack.assert_not_called()
+        assert producer.mock_calls == expected_calls
 
     def test_publish_refused_requeues_without_ack_or_reject(self, sleeps: list[float]) -> None:
         publish_error = PublishRefusedError("nack")
