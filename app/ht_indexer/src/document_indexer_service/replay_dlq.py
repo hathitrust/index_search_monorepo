@@ -13,9 +13,11 @@ from the RABBITMQ_HT_INDEXER_* environment variables.
 import argparse
 import sys
 
-from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.dead_letter_replay import replay_dead_letter_messages
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
+from ht_queue_service.queue_producer import QueueProducer
+from ht_utils.ht_errors import HTError
 from ht_utils.ht_logger import get_ht_logger
 from pika.exceptions import AMQPError
 
@@ -49,25 +51,28 @@ def main() -> None:
     # PathLike -- but for these packages (regular installed directories, not zips) they are.
     queue_settings = IndexerQueueSettings()
 
-    channel_creator = ChannelCreator(queue_settings)
-    channel = channel_creator.get_channel()
-    if channel is None:
-        logger.error("Unable to establish a RabbitMQ channel")
-        sys.exit(1)
-
+    queue_connection: QueueConnection | None = None
     try:
+        queue_connection = QueueConnection(queue_settings)
+        channel = queue_connection.channel()
+        if channel is None:
+            logger.error("Unable to establish a RabbitMQ channel")
+            sys.exit(1)
         replay_dead_letter_messages(
-            channel, QueueManager(queue_settings), max_messages=args.max, dry_run=args.dry_run
+            channel,
+            QueueManager(queue_settings),
+            QueueProducer(queue_settings, queue_connection),
+            max_messages=args.max,
+            dry_run=args.dry_run,
         )
-    except AMQPError as error:
+    except (HTError, AMQPError) as error:
         # Details were logged where it failed; the message that failed is still in the DLQ
         logger.error(f"Replay stopped: {error}")
         sys.exit(1)
     finally:
-        if channel.is_open:
-            channel.close()
-        if channel_creator.connection.queue_connection is not None:
-            channel_creator.connection.queue_connection.close()
+        # Closing the connection closes its channels, so unacked messages return to their queue
+        if queue_connection is not None:
+            queue_connection.close()
 
 
 if __name__ == "__main__":
