@@ -147,6 +147,8 @@ def fake_queue_connection() -> MagicMock:
 
     queue_connection.queue_connection = MagicMock(is_closed=False)
     queue_connection.queue_connection.channel.side_effect = new_channel
+    queue_connection.channel.side_effect = new_channel
+
     return queue_connection
 
 

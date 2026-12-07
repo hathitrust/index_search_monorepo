@@ -362,8 +362,5 @@ class QueueProducer:
     def close(self) -> None:
         """Close the producer's channel. The connection is left open: it may be shared, so its
         owner closes it. Channels opened by other threads go down with the connection."""
-        try:
-            if self.channel is not None and self.channel.is_open:
-                self.channel.close()
-        except pika.exceptions.AMQPError as err:  # the connection may already be gone
-            logger.warning("Error closing the producer channel", error=str(err))
+        if self.channel.pika_channel.is_open:
+            self.channel.retire()  # retire() closes the channel with a timeout, ignores errors, so no try needed

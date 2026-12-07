@@ -32,7 +32,7 @@ def generator(fake_queue_connection: MagicMock) -> GeneratorOnFakeConnection:
         fake_queue_connection.channels
     )  # the producer is built first
     consumer_channel.close.side_effect = lambda: closed.append("consumer channel")
-    producer_channel.close.side_effect = lambda: closed.append("producer channel")
+    producer_channel.close.side_effect = lambda **_: closed.append("producer channel")
     return GeneratorOnFakeConnection(service, consumer_channel, producer_channel, closed)
 
 
