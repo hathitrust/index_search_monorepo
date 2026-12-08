@@ -25,8 +25,8 @@ x-env-indexer: &env_indexer
     RABBITMQ_HT_INDEXER_USERNAME: guest
     RABBITMQ_HT_INDEXER_PASSWORD: guest
     MYSQL_HT_RO_HOST: mysql-sdr
-    MYSQL_HT_RO_USERNAME: mdp-admin
-    MYSQL_HT_RO_PASSWORD: mdp-admin
+    MYSQL_HT_RO_USERNAME: mdp-lib
+    MYSQL_HT_RO_PASSWORD: mdp-lib
     MYSQL_HT_RO_DATABASE: ht
     SDR_DIR: /sdr1/obj
     SOLR_CATALOG_RO_URL: http://solr-sdr-catalog:9033/solr/catalog

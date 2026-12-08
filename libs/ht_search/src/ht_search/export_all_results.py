@@ -5,6 +5,7 @@ from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
+import requests
 import yaml
 from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.text_processor import first_value, list_values
@@ -216,6 +217,13 @@ class SolrExporter:
         # in the q parameter appear in close proximity.
         formatted_boosts = ["^".join(map(str, field)) for field in query_fields]
         return " ".join(formatted_boosts)
+
+    def get_solr_status(self) -> requests.Response:
+        """Get the Solr status
+        :return: response
+        """
+        response = self.connection.get_solr_status()
+        return response
 
 
 if __name__ == "__main__":
