@@ -7,26 +7,29 @@ x-healthcheck-defaults: &healthcheck-defaults
   start_period: 30s
   retries: 5
 
-# Common environment variables for all services
-x-env-common: &env_common
-    SOLR_CATALOG_RO_URL: http://solr-sdr-catalog:9033/solr/catalog/
-    SOLR_FULL_TEXT_RO_URL: http://solr-lss-dev:8983/solr/core-x/
+x-env-solr-query: &env_solr_query
+    SOLR_CATALOG_RO_URL: http://solr-sdr-catalog:9033/solr/catalog
+    SOLR_FULL_TEXT_RO_URL: http://solr-lss-dev:8983/solr/core-x
     SOLR_FULL_TEXT_RO_USERNAME: admin
     SOLR_FULL_TEXT_RO_PASSWORD: solrRocks
-    SOLR_FULL_TEXT_RW_URL: http://solr-lss-dev:8983/solr/core-x/
+
+x-env-solr-index: &env_solr_index
+    SOLR_FULL_TEXT_RW_URL: http://solr-lss-dev:8983/solr/core-x
     SOLR_FULL_TEXT_RW_USERNAME: admin
     SOLR_FULL_TEXT_RW_PASSWORD: solrRocks
+
+# Environment variables specific to the indexer services
+x-env-indexer: &env_indexer
+    <<: [*env_solr_index]
+    RABBITMQ_HT_INDEXER_HOST: rabbitmq
+    RABBITMQ_HT_INDEXER_USERNAME: guest
+    RABBITMQ_HT_INDEXER_PASSWORD: guest
     MYSQL_HT_RO_HOST: mysql-sdr
     MYSQL_HT_RO_USERNAME: mdp-admin
     MYSQL_HT_RO_PASSWORD: mdp-admin
     MYSQL_HT_RO_DATABASE: ht
     SDR_DIR: /sdr1/obj
-
-# Environment variables specific to the indexer services
-x-env-indexer: &env_indexer
-    RABBITMQ_HT_INDEXER_HOST: rabbitmq
-    RABBITMQ_HT_INDEXER_USERNAME: guest
-    RABBITMQ_HT_INDEXER_PASSWORD: guest
+    SOLR_CATALOG_RO_URL: http://solr-sdr-catalog:9033/solr/catalog
 
 x-ht-indexer-vols: &ht_indexer_vols
     - ../tmp:/tmp
@@ -37,12 +40,6 @@ x-ht-indexer-vols: &ht_indexer_vols
 x-solr-query-vols: &solr_query_vols
     - ./app/solr_query:/workspace/app/solr_query
     - ./libs:/workspace/libs
-
-
-# Common + indexer environment merged once, so services reference a single alias
-# instead of `<<: [*env_common, *env_indexer]`, which trips the compose schema linter
-x-env-common-indexer: &env_common_indexer
-    <<: [*env_common, *env_indexer]
 
 services:
   document-retriever:
@@ -59,8 +56,8 @@ services:
     ports:
       - "8081:8081"
     environment:
-      << : *env_common_indexer
-      QUEUE_NAME: retriever_queue
+      << : *env_indexer
+      RABBITMQ_RETRIEVER_QUEUE_NAME: retriever_queue
     depends_on:
       solr-sdr-catalog: *healthy
       rabbitmq: *healthy
@@ -75,8 +72,6 @@ services:
     restart: always
     ports:
       - "3306:3306"
-    environment:
-      <<: *env_indexer
     healthcheck:
       <<: *healthcheck-defaults
       test:
@@ -88,7 +83,6 @@ services:
     ports:
       - "8983:8983"
     environment:
-      <<: *env_common
       ZK_HOST: zoo1:2181
       SOLR_OPTS: -XX:-UseLargePages
       SOLR_MODULES: analysis-extras
@@ -168,8 +162,8 @@ services:
     tty: true
     stdin_open: true
     environment:
-      << : *env_common_indexer
-      QUEUE_NAME: indexer_queue
+      << : *env_indexer
+      RABBITMQ_INDEXER_QUEUE_NAME: indexer_queue
     command: ["/workspace/.venv/bin/python", "-m","document_indexer_service.document_indexer_service", "--batch_size", "100" ]
   rabbitmq:
     image: rabbitmq:3.13-management
@@ -205,8 +199,7 @@ services:
       - ./coverage:/workspace/coverage
     command: ["/workspace/.venv/bin/python", "-m", "pytest", "tests", "--cov=src", "--cov-report=term-missing", "--cov-report=xml:/workspace/coverage/coverage.xml"]
     environment:
-      <<: *env_common_indexer
-      SOLR_URL: http://solr-sdr-catalog:9033/solr/catalog/
+      <<: *env_indexer
       COVERAGE_FILE: /workspace/coverage/.coverage
     depends_on:
       solr-sdr-catalog: *healthy
@@ -231,7 +224,7 @@ services:
     ports:
       - "8000:8000"
     environment:
-      <<: *env_common
+      <<: *env_solr_query
     command: [ "/workspace/.venv/bin/python", "-m", "ht_full_text_search.main", "--env",  "dev"]
   data-loader: # It is probably for this application I should create the image first
     profiles: [ solr-query, solr-query-tests ]
@@ -246,10 +239,11 @@ services:
     stdin_open: true
     tty: true
     environment:
-      <<: *env_common
+      # Needed for the solr query tests, but needs the credentials for *writing* to solr (which could differ)
+      <<: *env_solr_index
     depends_on:
       solr-lss-dev: *healthy
-    entrypoint: ["/bin/sh", "-c" ,"src/indexing_data.sh http://solr-lss-dev:8983 src/solr_dataset core-x" ]
+    entrypoint: ["/bin/sh", "-c" ,"src/indexing_data.sh src/solr_dataset" ]
   solr-query-tests:
     profiles: [ solr-query-tests ]
     build:
@@ -266,7 +260,7 @@ services:
       # and be writable (see the test_solr_query job), same as for ht-indexer-tests.
       - ./coverage:/workspace/coverage
     environment:
-      <<: *env_common
+      <<: *env_solr_query
       COVERAGE_FILE: /workspace/coverage/.coverage
     command: [ "/workspace/.venv/bin/python", "-m", "pytest", "--cov=src", "--cov-report=term-missing", "--cov-report=xml:/workspace/coverage/coverage.xml" ]
     depends_on:
