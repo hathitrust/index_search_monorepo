@@ -5,7 +5,7 @@ from typing import Any
 import sqlalchemy.exc
 from catalog_metadata.ht_indexer_config import MAX_ITEM_IDS
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_mysql import HtMysql
+from ht_utils.ht_mysql import HTMysql
 
 logger = get_ht_logger(name=__name__)
 
@@ -51,7 +51,7 @@ def extract_namespace_and_id(document_id: str) -> tuple[str | None, str | None]:
 
 
 class MysqlMetadataExtractor:
-    def __init__(self, db_conn: HtMysql):
+    def __init__(self, db_conn: HTMysql):
         self.mysql_obj = db_conn
 
     def add_large_coll_id_field(self, doc_id: str) -> list[dict[str, Any]]:

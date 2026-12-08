@@ -3,7 +3,7 @@ import json
 import os
 from random import shuffle
 
-from ht_document.ht_document import HtDocument
+from ht_document.ht_document import HTDocument
 from src.ht_utils import get_ht_logger
 
 logger = get_ht_logger(name=__name__)
@@ -19,7 +19,7 @@ def get_percentage(lst: list, percentage: float):
 
 
 def get_ht_id_source_path(ht_id):
-    ht_document = HtDocument(document_id=ht_id, document_repository="pairtree")
+    ht_document = HTDocument(document_id=ht_id, document_repository="pairtree")
 
     return ht_document.source_path
 

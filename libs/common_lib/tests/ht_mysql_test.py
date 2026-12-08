@@ -5,24 +5,68 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import sqlalchemy.exc
-from ht_utils.ht_mysql import HtMysql, get_mysql_conn
+from ht_utils.ht_mysql import HTMysql, HTMysqlParameters, get_mysql_conn
 from ht_utils.testing import capture_logs
+from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.pool import QueuePool
 
 
 @pytest.fixture(autouse=True)
 def reset_ht_mysql_singleton() -> Generator[None]:
-    """HtMysql._engine/_engine_config are class-level singletons; reset them before each
+    """HTMysql._engine/_mysql_params are class-level singletons; reset them before each
     test so tests don't depend on execution order or leak config across the test session."""
-    HtMysql._engine = None
-    HtMysql._engine_config = None
+    HTMysql._engine = None
+    HTMysql._mysql_params = None
     yield
-    HtMysql._engine = None
-    HtMysql._engine_config = None
+    HTMysql._engine = None
+    HTMysql._mysql_params = None
 
 
-class TestHtMysql:
+def fake_mysql_parameters() -> HTMysqlParameters:
+    return HTMysqlParameters(
+        _env_prefix="MYSQL_TEST_",
+        host="host",
+        username="user",
+        password="pass",
+        database="db",
+    )
+
+
+class TestHTMysqlParameters:
+    class TestHTEnvConfig:
+        @pytest.mark.parametrize(
+            ("var", "validation_error"),
+            [
+                pytest.param("MYSQL_TEST_PASSWORD", "password"),
+                pytest.param("MYSQL_TEST_USERNAME", "username"),
+            ],
+        )
+        def test_raises_error_when_missing(
+            self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
+        ) -> None:
+            monkeypatch.delenv(var, raising=False)
+
+            with pytest.raises(ValidationError, match=validation_error):
+                HTMysqlParameters(_env_prefix="MYSQL_TEST_")
+
+        @pytest.mark.parametrize(
+            ("var", "validation_error"),
+            [
+                pytest.param("MYSQL_TEST_PASSWORD", "password"),
+                pytest.param("MYSQL_TEST_USERNAME", "username"),
+            ],
+        )
+        def test_raises_error_when_empty(
+            self, var: str, validation_error: str, monkeypatch: pytest.MonkeyPatch
+        ) -> None:
+            monkeypatch.setenv(var, "")
+
+            with pytest.raises(ValidationError, match=validation_error):
+                HTMysqlParameters(_env_prefix="MYSQL_TEST_")
+
+
+class TestHTMysql:
     @patch("ht_utils.ht_mysql.create_engine")
     def test_init_raises_when_database_is_unreachable(self, mock_create_engine: MagicMock) -> None:
         """A bad password or unreachable host must fail at construction time,
@@ -38,28 +82,32 @@ class TestHtMysql:
     def test_second_construction_with_same_config_reuses_the_engine(
         self, mock_create_engine: MagicMock
     ) -> None:
-        HtMysql("host", "user", "pass", "db")
-        engine_after_first = HtMysql._engine
+        HTMysql(fake_mysql_parameters())
+        engine_after_first = HTMysql._engine
 
-        HtMysql("host", "user", "pass", "db")
+        HTMysql(fake_mysql_parameters())
 
-        assert HtMysql._engine is engine_after_first
+        assert HTMysql._engine is engine_after_first
         mock_create_engine.assert_called_once()
 
     @patch("ht_utils.ht_mysql.create_engine")
     def test_second_construction_with_different_config_raises(
         self, mock_create_engine: MagicMock
     ) -> None:
-        HtMysql("host", "user", "pass", "db")
+        HTMysql(fake_mysql_parameters())
 
         with pytest.raises(
             RuntimeError, match="Engine already created with different configuration"
         ):
-            HtMysql("other-host", "user", "pass", "db")
+            HTMysql(
+                HTMysqlParameters(
+                    host="other_host", username="user", password="pass", database="db"
+                )
+            )
 
     def test_get_engine_raises_before_any_construction(self) -> None:
-        with pytest.raises(RuntimeError, match="HtMysql engine not initialized"):
-            HtMysql._get_engine()
+        with pytest.raises(RuntimeError, match="HTMysql engine not initialized"):
+            HTMysql._get_engine()
 
     def test_concurrent_construction_with_same_config_creates_engine_exactly_once(
         self, monkeypatch: pytest.MonkeyPatch
@@ -80,7 +128,7 @@ class TestHtMysql:
         monkeypatch.setattr("ht_utils.ht_mysql.create_engine", slow_create_engine)
 
         threads = [
-            threading.Thread(target=HtMysql, args=("host", "user", "pass", "db")) for _ in range(8)
+            threading.Thread(target=HTMysql, args=(fake_mysql_parameters(),)) for _ in range(8)
         ]
         for thread in threads:
             thread.start()
@@ -119,7 +167,14 @@ class TestHtMysql:
         secret = "S3cr3t-Pa55word-do-not-log"
 
         with capture_logs() as entries, pytest.raises(sqlalchemy.exc.SQLAlchemyError) as exc_info:
-            HtMysql("localhost", "some-user", secret, "some_database")
+            HTMysql(
+                HTMysqlParameters(
+                    host="default.invalid",
+                    username="some-user",
+                    password=secret,
+                    database="some_database",
+                )
+            )
 
         errors = [e for e in entries if e["log_level"] == "error"]
         assert errors
@@ -137,8 +192,8 @@ class TestHtMysql:
             pool_timeout=0.1,
             connect_args={"check_same_thread": False},
         )
-        HtMysql._engine = engine
-        ht_mysql = HtMysql.__new__(HtMysql)
+        HTMysql._engine = engine
+        ht_mysql = HTMysql.__new__(HTMysql)
 
         with engine.connect(), pytest.raises(sqlalchemy.exc.TimeoutError):
             ht_mysql.query_mysql("SELECT 1")

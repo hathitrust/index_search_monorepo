@@ -11,8 +11,8 @@ from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import ht_env_config
 from pika.adapters.blocking_connection import BlockingChannel
+from pydantic_settings import SettingsConfigDict
 
 current = os.path.dirname(__file__)
 
@@ -46,9 +46,11 @@ class QueueTestSettings(QueueSettings):
     retry_interval: int = 5
     shutdown_on_empty_queue: bool = False
 
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_prefix="RABBITMQ_TEST_")
+
 
 @pytest.fixture
-def get_retriever_service_solr_parameters() -> dict[str, Any]:
+def get_retriever_service_solr_query_parameters() -> dict[str, Any]:
     return {"q": "*:*", "rows": 10, "wt": "json"}
 
 
@@ -76,11 +78,6 @@ def get_item_metadata(
     get_record_data: dict[str, Any], get_catalog_record_metadata: CatalogRecordMetadata
 ) -> CatalogItemMetadata:
     return CatalogItemMetadata("mdp.39015078560292", get_catalog_record_metadata)
-
-
-@pytest.fixture
-def solr_catalog_url() -> str:
-    return ht_env_config.solr_catalog_ro.url
 
 
 @pytest.fixture

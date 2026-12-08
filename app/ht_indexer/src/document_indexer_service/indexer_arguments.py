@@ -1,14 +1,9 @@
 import argparse
 import sys
 
-from ht_indexer_api.ht_indexer_api import (
-    DEFAULT_READ_TIMEOUT_SECONDS,
-    HTSolrAPI,
-    positive_seconds,
-)
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from pydantic import ValidationError
 from pydantic_settings import SettingsConfigDict
 
@@ -16,13 +11,11 @@ from . import indexer_config_file_path
 
 logger = get_ht_logger(name=__name__)
 
-# Higher than the HTSolrAPI default (10s), which the search and retriever code still use: while
-# uploading a batch, Solr may stop reading for longer than that and the upload is cut.
-INDEXER_CONNECT_TIMEOUT_SECONDS = 60.0
-
 
 class IndexerQueueSettings(QueueSettings):
     model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
         env_prefix="RABBITMQ_INDEXER_",
         yaml_file=indexer_config_file_path / "indexer_config.yml",
         yaml_config_section="queue",
@@ -47,34 +40,9 @@ class IndexerServiceArguments:
             "Overrides batch_size in indexer_config.yml; without it, the config value is used.",
         )
 
-        parser.add_argument(
-            "--solr_timeout",
-            type=positive_seconds,
-            default=DEFAULT_READ_TIMEOUT_SECONDS,
-            help="Seconds to wait for Solr to send data before a request fails (default: "
-            f"{DEFAULT_READ_TIMEOUT_SECONDS:g}). It is the longest silence allowed between bytes "
-            "from Solr, not a limit on the whole request. A timeout is treated as a temporary "
-            "failure: the messages stay on the queue.",
-        )
-
-        parser.add_argument(
-            "--solr_connect_timeout",
-            type=positive_seconds,
-            default=INDEXER_CONNECT_TIMEOUT_SECONDS,
-            help="Seconds to wait for Solr to accept the connection (default: "
-            f"{INDEXER_CONNECT_TIMEOUT_SECONDS:g}). The HTTP client also applies it while the "
-            "request body is being sent, so it is the longest an upload may stall before the "
-            "request fails with 'Connection aborted ... timed out'. A timeout is treated as a "
-            "temporary failure: the messages stay on the queue.",
-        )
-
         self.args = parser.parse_args()
 
-        self.solr_api_full_text = HTSolrAPI(
-            ht_env_config.solr_full_text_rw,
-            read_timeout=self.args.solr_timeout,
-            connect_timeout=self.args.solr_connect_timeout,
-        )
+        self.solr_conn = HTSolrConnection.full_text_indexer()
 
         self.document_local_path = self.args.document_local_path
 

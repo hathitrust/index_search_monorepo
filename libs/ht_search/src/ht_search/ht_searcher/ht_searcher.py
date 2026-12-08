@@ -3,9 +3,8 @@ from collections.abc import Generator
 from typing import Any, cast
 
 import requests
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
-from requests.auth import HTTPBasicAuth
+from ht_utils.ht_solr import HTSolrConnection
 
 from ht_search.config_search import add_shards
 from ht_search.ht_query.ht_query import HTSearchQuery
@@ -41,48 +40,17 @@ class HTSearcher:
 
     def __init__(
         self,
-        solr_conn_params: SolrConnectionParameters,
+        solr_conn: HTSolrConnection,
         ht_search_query: HTSearchQuery | None = None,
         environment: str = "dev",
     ):
         self.environment = environment  # Not sure if we need it right now
         self.query_maker = ht_search_query
 
-        # TODO HTTP request string and JSON object. We should transform the query string into a JSON object
-        self.headers = {"Content-type": "application/json"}
-
-        self.solr_url = solr_conn_params.url
-        # TODO move to SolrConnectionParams
-        self.auth: HTTPBasicAuth | None
-        if (
-            solr_conn_params.username is not None
-            and solr_conn_params.username
-            and solr_conn_params.password is not None
-            and solr_conn_params.password
-        ):
-            self.auth = HTTPBasicAuth(
-                solr_conn_params.username, solr_conn_params.password.get_secret_value()
-            )
-        else:
-            self.auth = None
+        self.connection = solr_conn
 
     def send_query(self, params: dict[str, Any]) -> requests.Response:
-
-        # Use stream=True to avoid loading all the data in memory at once (useful for large responses)
-        # In chunked transfer, the data stream is divided into a series of non-overlapping "chunks".
-
-        if self.solr_url is None:
-            raise RuntimeError("solr_url is required")
-
-        response = requests.post(
-            url=f"{self.solr_url.rstrip('/')}/query",
-            params=params,
-            headers=self.headers,
-            stream=True,
-            auth=self.auth,
-        )
-
-        return response
+        return self.connection.query_stream(params)
 
     def solr_facets_output(
         self,
@@ -171,7 +139,7 @@ class HTSearcher:
         try:
             total_records = output.get("response").get("numFound")
         except Exception as e:
-            logger.error(f"Solr index {self.solr_url} seems empty {e}")
+            logger.error(f"Solr index seems empty {e}")
             exit()
         count_records = 0
         while count_records < total_records:

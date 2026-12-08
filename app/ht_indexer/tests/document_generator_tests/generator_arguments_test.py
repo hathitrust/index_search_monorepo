@@ -5,8 +5,6 @@ from unittest.mock import patch
 import pytest
 from document_generator.generator_arguments import GeneratorServiceArguments
 
-SOLR_URL = "http://solr-lss-dev:8983/solr/core-x/"
-
 
 def _arguments(monkeypatch: pytest.MonkeyPatch, *extra: str) -> GeneratorServiceArguments:
     """Parse a command line the way the generator does, with the real generator_config.yml."""
