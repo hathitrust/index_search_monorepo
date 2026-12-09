@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Iterator
 from unittest.mock import MagicMock
@@ -9,7 +10,7 @@ from ht_queue_service.queue_producer import QueueProducer
 
 HEARTBEAT_SECONDS = 2
 # RabbitMQ closes a connection after two missed heartbeats (about 4 s here)
-IDLE_SECONDS = 8
+IDLE_SECONDS = 15
 
 
 class TestSharedConnection:
@@ -65,13 +66,15 @@ class TestSharedConnectionIdle:
             finally:
                 cleanup.close()
 
-    def test_publishes_after_idle_longer_than_the_heartbeat(
+    def test_consumer_reads_after_idle_longer_than_the_heartbeat(
         self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
     ) -> None:
-        queue_connection, _, producer = shared
+        _, consumer, producer = shared
+        assert consumer.channel is not None
+        message = {"ht_id": "test.idle", "content": "after idle"}
 
         time.sleep(IDLE_SECONDS)
-        producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})
+        producer.publish_messages(message)
+        _, _, body = consumer.channel.basic_get(consumer.queue_manager.queue_name, auto_ack=True)
 
-        assert queue_connection.queue_connection is not None
-        assert queue_connection.queue_connection.is_open
+        assert body is not None and json.loads(body) == message

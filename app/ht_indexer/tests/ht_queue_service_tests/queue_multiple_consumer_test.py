@@ -3,6 +3,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from conftest import QueueTestSettings, close_channel_and_connection, purge_queue
@@ -231,6 +232,27 @@ class TestHTMultipleQueueConsumer:
 
         logger.info("Closing the channel and connection for the consumer instance")
         close_channel_and_connection(multiple_consumer_instance)
+
+    @pytest.mark.parametrize(
+        "channel_outcome",
+        [
+            pytest.param(None, id="connection-closed"),
+            pytest.param(RuntimeError("Failed to create channel"), id="channel-creation-fails"),
+        ],
+    )
+    def test_start_consuming_false_when_no_channel_can_be_opened(
+        self, fake_queue_connection: MagicMock, channel_outcome: RuntimeError | None
+    ) -> None:
+        consumer = HTMultipleConsumerServiceConcrete(QueueTestSettings(), fake_queue_connection)
+        # The broker closes the channel; QueueConnection.channel() then returns None (closed
+        # connection) or raises RuntimeError, and the consumer must not open its own connection
+        fake_queue_connection.channels[0].is_closed = True
+        fake_queue_connection.channel.side_effect = channel_outcome
+        fake_queue_connection.channel.return_value = None
+
+        consumed = consumer.start_consuming()
+
+        assert not consumed
 
     def test_consume_dead_letter_messages_empty_queue_yields_none_after_timeout(
         self, make_queue_connection: Callable[..., QueueConnection]

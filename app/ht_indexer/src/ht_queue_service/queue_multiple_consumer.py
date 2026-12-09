@@ -178,25 +178,18 @@ class QueueMultipleConsumer(ABC):
         queue_name: str = "",
     ) -> Generator[tuple[Any, Any, Any]]:
         """
-         This method consumes messages from the queue.
-        :param channel: The RabbitMQ channel to consume messages from.
-        :param inactivity_timeout: time in seconds to wait for a message before returning None
-        :param queue_name: The name of the queue to consume messages from. If None, it will use the queue name from the configuration.
-        :raises Exception: If there is an error while consuming messages.
-        :return: a generator that yields a dictionary with the method_frame, properties, and body of the message.
-        Always ask if method_frame is None when you use this function
-        We use channel.consume() to consume messages from the queue.
-        RabbitMQ registers the process, creating a consumer tag as an identifier for the consumer.
-        This register is active until you cancel the consumer or close the channel/connection.
-        Inactivity timeout is the time in seconds to wait for a message before returning None, the consumer will
+        Read messages from a queue, one basic_get at a time, until none arrives for inactivity_timeout seconds.
+        The caller acknowledges each message on the same channel it passed in.
+
+        :param channel: The channel to read and acknowledge on. It is used as given: if it is closed, the
+        error is raised, because a message read on another channel could not be acknowledged on this one.
+        :param inactivity_timeout: seconds to wait for a message before yielding (None, None, None) and stopping.
+        The wait starts again each time a message arrives.
+        :param queue_name: The name of the queue to read from.
+        :raises Exception: If basic_get fails (for example, the channel is closed).
+        :return: a generator of (method_frame, properties, body). Always check whether method_frame is None.
         """
         try:
-            if not self.channel or self.channel.is_closed:
-                logger.warning("Queue setup not ready. Reinitializing channel and setup.")
-                self.queue_reconnect()
-
-            # The thread-safe Channel has no consume(), so poll with basic_get; the timer restarts
-            # whenever a message arrives, as inactivity_timeout does in pika's consume().
             deadline = time.monotonic() + inactivity_timeout
             while True:
                 method_frame, properties, body = channel.basic_get(queue=queue_name, auto_ack=False)

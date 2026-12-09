@@ -288,8 +288,12 @@ def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue(
             ).method.message_count
             == 0
         )
-        bodies = [channel.basic_get(queue_manager.queue_name, auto_ack=True)[2] for _ in messages]
-        assert [json.loads(body or "null") for body in bodies] == messages
+        replayed: list[Any] = []
+        for _ in messages:
+            _, _, body = channel.basic_get(queue_manager.queue_name, auto_ack=True)
+            assert body is not None
+            replayed.append(json.loads(body))
+        assert replayed == messages
     finally:
         channel.queue_purge(queue_manager.queue_name)
         channel.queue_purge(queue_manager.dead_letter_queue_name)
