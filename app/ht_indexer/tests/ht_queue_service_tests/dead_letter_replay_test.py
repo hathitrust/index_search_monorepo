@@ -9,6 +9,7 @@ import pika
 import pytest
 from conftest import ConcreteQueueConsumer, QueueTestSettings, close_channel_and_connection
 from ht_queue_service.dead_letter_replay import ReplaySummary, replay_dead_letter_messages
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import (
     MessageTooLargeError,
     PublishConnectionError,
@@ -248,10 +249,13 @@ def test_replay_message_that_is_not_json_stays_in_the_dead_letter_queue(body: by
 @pytest.mark.integration
 def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue(
     make_producer: Callable[..., QueueProducer],
+    make_queue_connection: Callable[..., QueueConnection],
 ) -> None:
     """With a real RabbitMQ: reject messages so the broker dead-letters them, then replay them."""
     producer = make_producer()
-    consumer = ConcreteQueueConsumer(QueueTestSettings())
+    consumer = ConcreteQueueConsumer(
+        QueueTestSettings(), make_queue_connection(QueueTestSettings())
+    )
     assert consumer.channel is not None
     channel = consumer.channel
     queue_manager = consumer.queue_manager
@@ -285,7 +289,7 @@ def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue(
             == 0
         )
         bodies = [channel.basic_get(queue_manager.queue_name, auto_ack=True)[2] for _ in messages]
-        assert [json.loads(body) for body in bodies if body is not None] == messages
+        assert [json.loads(body or "null") for body in bodies] == messages
     finally:
         channel.queue_purge(queue_manager.queue_name)
         channel.queue_purge(queue_manager.dead_letter_queue_name)

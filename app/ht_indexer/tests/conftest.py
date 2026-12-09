@@ -7,14 +7,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
-from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import ht_env_config
-from pika.adapters.blocking_connection import BlockingChannel
+from pika.adapters.thread_safe_connection import Channel
 
 current = os.path.dirname(__file__)
 
@@ -161,23 +160,13 @@ class QueueServiceLike(Protocol):
     """Structural type for QueueProducer/QueueMultipleConsumer -- they don't
     share a base class, but both expose this same shape."""
 
-    channel: BlockingChannel | None
-    channel_creator: ChannelCreator
+    channel: Channel | None
+    queue_connection: QueueConnection
     queue_manager: QueueManager
 
 
-def ensure_queue_ready_and_purged(service: QueueServiceLike) -> None:
-    """Make sure the queue exists, then start the test from an empty queue.
-
-    This is the ~5-line "is it ready, reconnect if not, purge" block every queue
-    test re-implemented inline before doing anything else.
-    """
-    if not service.queue_manager.is_ready(service.channel):
-        # is_ready() leaves the channel closed when the queue is missing: open a new one
-        service.channel = service.channel_creator.get_channel()
-        assert service.channel is not None
-        service.channel.confirm_delivery()  # same mode as QueueProducer; harmless for consumers
-        service.queue_manager.set_up_queue(service.channel)
+def purge_queue(service: QueueServiceLike) -> None:
+    """Start the test from an empty queue. The consumer's __init__ already set the queue up."""
     assert service.channel is not None
     service.channel.queue_purge(service.queue_manager.queue_name)
 
@@ -188,8 +177,7 @@ def close_channel_and_connection(service: QueueServiceLike) -> None:
     """
     assert service.channel is not None
     service.channel.close()
-    assert service.channel_creator.connection.queue_connection is not None
-    service.channel_creator.connection.queue_connection.close()
+    service.queue_connection.close()
 
 
 def drain_ht_ids(consumer: QueueMultipleConsumer, timeout: int = 5) -> list[str]:

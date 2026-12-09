@@ -4,9 +4,10 @@ from typing import Any
 
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_utils import get_queue_message_id
+from pika.adapters.thread_safe_connection import Channel
 from pika.exceptions import AMQPError
 
-from ht_queue_service.queue_manager import QueueChannel, QueueManager
+from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_producer import MessageTooLargeError, PublishError, QueueProducer
 
 logger = get_ht_logger(name=__name__)
@@ -29,7 +30,7 @@ def _parse(body: bytes) -> dict[str, Any] | None:  # Any: the document's fields 
 
 
 def replay_dead_letter_messages(
-    channel: QueueChannel,
+    channel: Channel,
     queue_manager: QueueManager,
     producer: QueueProducer,
     max_messages: int | None = None,

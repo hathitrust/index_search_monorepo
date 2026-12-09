@@ -68,7 +68,7 @@ def _make_service(solr_api_full_text: HTSolrAPI) -> tuple[DocumentIndexerQueueSe
     """DocumentIndexerQueueService.__init__ connects to a live RabbitMQ broker via its
     parent class, which isn't needed to exercise process_batch's own logic. Build the
     instance without running __init__ and set only what process_batch actually touches.
-    Returns the channel mock separately (typed as MagicMock, not BlockingChannel | None)
+    Returns the channel mock separately (typed as MagicMock, not Channel | None)
     so tests can assert on it without a None-narrowing check.
     """
     service = DocumentIndexerQueueService.__new__(DocumentIndexerQueueService)

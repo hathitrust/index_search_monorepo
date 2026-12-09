@@ -4,6 +4,7 @@ import os
 from typing import Any
 
 from catalog_metadata.ht_indexer_config import DOCUMENT_LOCAL_PATH
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_mysql import HtMysql
@@ -23,6 +24,8 @@ class DocumentGeneratorServiceLocal(DocumentGeneratorService):
         document_repository: str = "local",
         document_local_folder: str = "indexing_data",
         tgt_local: bool = True,
+        *,
+        queue_connection: QueueConnection,
     ):
         """
         This class is responsible to retrieve from the queue a message with metadata at item level and generates
@@ -34,6 +37,7 @@ class DocumentGeneratorServiceLocal(DocumentGeneratorService):
         :param document_local_folder: Folder where the documents are stored
         :param document_repository: The plain text of the item is in the local or remote repository
         :param tgt_local: Indicates if the document will be published in a queue or locally
+        :param queue_connection: Open connection for the source queue; close() closes it
         """
 
         super().__init__(
@@ -42,6 +46,7 @@ class DocumentGeneratorServiceLocal(DocumentGeneratorService):
             None,
             document_repository=document_repository,
             tgt_local=tgt_local,
+            queue_connection=queue_connection,
         )
 
         self.document_local_folder = document_local_folder
@@ -84,6 +89,10 @@ def main() -> None:
 
     init_args_obj = GeneratorServiceArguments(parser)
 
+    # With --tgt_local the arguments open no connection, so open the one the consumer needs
+    queue_connection = init_args_obj.queue_connection or QueueConnection(
+        init_args_obj.src_queue_settings
+    )
     # Generate full-text search document in a local folder
     document_generator_service = DocumentGeneratorServiceLocal(
         init_args_obj.db_conn,
@@ -92,8 +101,12 @@ def main() -> None:
         document_repository=init_args_obj.document_repository,
         document_local_folder="indexing_data",
         tgt_local=init_args_obj.tgt_local,
+        queue_connection=queue_connection,
     )
-    document_generator_service.start_consuming()
+    try:
+        document_generator_service.start_consuming()
+    finally:
+        document_generator_service.close()
 
 
 if __name__ == "__main__":
