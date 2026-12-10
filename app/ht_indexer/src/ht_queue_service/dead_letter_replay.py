@@ -32,7 +32,7 @@ def _parse(body: bytes) -> dict[str, Any] | None:  # Any: the document's fields 
 def replay_dead_letter_messages(
     channel: Channel,
     queue_manager: QueueManager,
-    producer: QueueProducer,
+    producer: QueueProducer | None,
     max_messages: int | None = None,
     dry_run: bool = False,
 ) -> ReplaySummary:
@@ -49,12 +49,15 @@ def replay_dead_letter_messages(
 
     :param channel: An open RabbitMQ channel, used to read the dead-letter queue
     :param queue_manager: Gives the name of the dead-letter queue
-    :param producer: Publishes to the main queue
+    :param producer: Publishes to the main queue; may be None for a dry run
     :param max_messages: Replay at most this many messages (None means all of them)
     :param dry_run: Only report which messages would be replayed; leave the dead-letter queue as is
     :raises pika.exceptions.ChannelClosedByBroker: If the dead-letter queue does not exist
+    :raises ValueError: If there is no producer and this is not a dry run
     :raises PublishError, MessageTooLargeError: If publishing a message fails (it is left in place)
     """
+    if producer is None and not dry_run:
+        raise ValueError("A producer is required unless this is a dry run")
     dead_letter_queue = queue_manager.dead_letter_queue_name
     # passive=True: only look, never create the queue
     status = channel.queue_declare(queue=dead_letter_queue, passive=True)
@@ -99,6 +102,7 @@ def replay_dead_letter_messages(
             skipped_tags.append(delivery_tag)
             continue
 
+        assert producer is not None  # checked on entry; narrows the type for mypy
         try:
             producer.publish_messages(message)
         except (PublishError, MessageTooLargeError, AMQPError) as error:

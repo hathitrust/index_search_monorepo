@@ -3,7 +3,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import QueueTestSettings, close_channel_and_connection, purge_queue
@@ -275,6 +275,22 @@ class TestHTMultipleQueueConsumer:
         elapsed = time.monotonic() - started
 
         assert (results, elapsed >= 1) == ([(None, None, None)], True)
+
+    def test_consume_dead_letter_messages_deadline_passing_before_sleep_yields_none(
+        self, fake_queue_connection: MagicMock
+    ) -> None:
+        """The thread can be preempted between the deadline check and the sleep."""
+        consumer = HTMultipleConsumerServiceConcrete(QueueTestSettings(), fake_queue_connection)
+        channel = MagicMock()
+        channel.basic_get.return_value = (None, None, None)
+        # Readings: set the deadline (1.0), check it, compute the sleep (too late), check again
+        clock = MagicMock(sleep=time.sleep)
+        clock.monotonic.side_effect = [0.0, 0.9, 1.1, 1.2]
+
+        with patch("ht_queue_service.queue_multiple_consumer.time", clock):
+            results = list(consumer.consume_dead_letter_messages(channel, inactivity_timeout=1))
+
+        assert results == [(None, None, None)]
 
     def test_queue_requeue_message_requeue_false(
         self,

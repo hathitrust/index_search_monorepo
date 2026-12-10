@@ -199,6 +199,15 @@ def test_dry_run_publishes_nothing_and_hands_every_message_back() -> None:
     assert channel.unacked == {}
 
 
+def test_replay_without_a_producer_is_refused_before_reading_any_message() -> None:
+    channel = FakeChannel([_body("a")])
+
+    with pytest.raises(ValueError, match="producer"):
+        replay_dead_letter_messages(cast(Channel, channel), _queue_manager(), None)
+
+    assert channel.get_count == 0
+
+
 @pytest.mark.parametrize(
     "error",
     [

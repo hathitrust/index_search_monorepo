@@ -200,7 +200,9 @@ class QueueMultipleConsumer(ABC):
                     yield None, None, None
                     return
                 else:
-                    time.sleep(min(self.DEAD_LETTER_POLL_SECONDS, deadline - time.monotonic()))
+                    # The deadline may have passed since the check above; sleep() rejects negatives
+                    remaining = max(0.0, deadline - time.monotonic())
+                    time.sleep(min(self.DEAD_LETTER_POLL_SECONDS, remaining))
 
         except Exception as e:
             logger.error(f"Connection Interrupted: {e}")
