@@ -1,27 +1,28 @@
 import json
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, NamedTuple, cast
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pika
 import pytest
 from conftest import ConcreteQueueConsumer, QueueTestSettings, close_channel_and_connection
 from ht_queue_service.dead_letter_replay import ReplaySummary, replay_dead_letter_messages
+from ht_queue_service.queue_connection import QueueConnection
+from ht_queue_service.queue_producer import (
+    MessageTooLargeError,
+    PublishConnectionError,
+    PublishRefusedError,
+    PublishUnroutableError,
+    QueueProducer,
+)
 from ht_utils.testing import assert_log_entry, capture_logs
-from pika.adapters.blocking_connection import BlockingChannel
-from pika.exceptions import NackError, UnroutableError
+from pika.adapters.thread_safe_connection import Channel
 
 
 def _body(ht_id: str) -> bytes:
     return json.dumps({"id": ht_id}).encode()
-
-
-class PublishedMessage(NamedTuple):
-    exchange: str
-    routing_key: str
-    body: bytes
-    mandatory: bool
 
 
 class FakeChannel:
@@ -31,42 +32,19 @@ class FakeChannel:
     basic_get stays "unacked" until it is acked, or nacked with requeue (then it goes back to the
     front of `dead_letters`). Delivery tags are 1, 2, 3... for every message read.
 
-    It answers like RabbitMQ does, so a replay that forgets a safety setting fails here:
-    - a refusal of the broker (`NackError`) is only seen when confirm_delivery() was called
-    - an unroutable message (`UnroutableError`) is only seen with confirm_delivery() and
-      mandatory=True. Otherwise the message is dropped silently.
-
-    :param publish_errors: Maps the number of a basic_publish call (1 is the first) to the error
-        the broker gives for it
     :param nack_error: Error raised by basic_nack, like a channel that has closed
-    :param dead_letter_again: Every message that is published fails in its consumer and comes
-        back to the dead-letter queue
     """
 
-    def __init__(
-        self,
-        dead_letters: list[bytes],
-        publish_errors: dict[int, Exception] | None = None,
-        nack_error: Exception | None = None,
-        dead_letter_again: bool = False,
-    ) -> None:
+    def __init__(self, dead_letters: list[bytes], nack_error: Exception | None = None) -> None:
         self.dead_letters = list(dead_letters)
-        self.publish_errors = publish_errors or {}
         self.nack_error = nack_error
-        self.dead_letter_again = dead_letter_again
-        self.confirms_enabled = False
-        self.published: list[PublishedMessage] = []
         self.acked: list[int] = []
         self.get_count = 0
         self.unacked: dict[int, bytes] = {}
-        self._publish_count = 0
         self._next_tag = 1
 
     def queue_declare(self, queue: str, passive: bool = False) -> SimpleNamespace:
         return SimpleNamespace(method=SimpleNamespace(message_count=len(self.dead_letters)))
-
-    def confirm_delivery(self) -> None:
-        self.confirms_enabled = True
 
     def basic_get(
         self, queue: str, auto_ack: bool = False
@@ -79,27 +57,6 @@ class FakeChannel:
         body = self.dead_letters.pop(0)
         self.unacked[delivery_tag] = body
         return SimpleNamespace(delivery_tag=delivery_tag), None, body
-
-    def basic_publish(
-        self,
-        exchange: str,
-        routing_key: str,
-        body: bytes,
-        properties: pika.BasicProperties | None = None,
-        mandatory: bool = False,
-    ) -> None:
-        self._publish_count += 1
-        error = self.publish_errors.get(self._publish_count)
-        if error is not None:
-            seen_by_the_caller = self.confirms_enabled and (
-                mandatory or not isinstance(error, UnroutableError)
-            )
-            if isinstance(error, NackError | UnroutableError) and not seen_by_the_caller:
-                return  # The broker lost the message and nobody was told
-            raise error
-        self.published.append(PublishedMessage(exchange, routing_key, body, mandatory))
-        if self.dead_letter_again:
-            self.dead_letters.append(body)
 
     def basic_ack(self, delivery_tag: int) -> None:
         del self.unacked[delivery_tag]
@@ -116,40 +73,58 @@ class FakeChannel:
             self.dead_letters[0:0] = returned
 
 
+class FakeProducer:
+    """The replay's view of QueueProducer: it records each message, or raises our publish error.
+
+    :param publish_errors: Maps the number of a publish_messages call (1 is the first) to its error
+    :param dead_letter_again: Every published message fails again and returns to this dead-letter queue
+    """
+
+    def __init__(
+        self,
+        publish_errors: dict[int, Exception] | None = None,
+        dead_letter_again: FakeChannel | None = None,
+    ) -> None:
+        self.publish_errors = publish_errors or {}
+        self.dead_letter_again = dead_letter_again
+        self.published: list[dict[str, Any]] = []
+        self._publish_count = 0
+
+    def publish_messages(self, queue_message: dict[str, Any]) -> None:
+        self._publish_count += 1
+        if error := self.publish_errors.get(self._publish_count):
+            raise error
+        self.published.append(queue_message)
+        if self.dead_letter_again is not None:
+            self.dead_letter_again.dead_letters.append(json.dumps(queue_message).encode())
+
+
 def _queue_manager() -> MagicMock:
-    return MagicMock(
-        queue_name="indexer_queue",
-        main_exchange_name="indexer_queue_exchange",
-        dead_letter_queue_name="indexer_queue_dlq",
+    return MagicMock(dead_letter_queue_name="indexer_queue_dlq")
+
+
+def _replay(
+    channel: FakeChannel, producer: FakeProducer | None = None, **options: Any
+) -> ReplaySummary:
+    return replay_dead_letter_messages(
+        cast(Channel, channel),
+        _queue_manager(),
+        cast(QueueProducer, producer or FakeProducer()),
+        **options,
     )
-
-
-def _replay(channel: FakeChannel, **options: Any) -> ReplaySummary:
-    return replay_dead_letter_messages(cast(BlockingChannel, channel), _queue_manager(), **options)
 
 
 def test_replay_publishes_to_the_main_queue_then_acknowledges_the_dead_letter() -> None:
     channel = FakeChannel([_body("a"), _body("b")])
+    producer = FakeProducer()
 
-    summary = _replay(channel)
+    summary = _replay(channel, producer)
 
     assert summary.replayed == 2
-    assert [(m.exchange, m.routing_key, m.body) for m in channel.published] == [
-        ("indexer_queue_exchange", "indexer_queue", _body("a")),
-        ("indexer_queue_exchange", "indexer_queue", _body("b")),
-    ]
+    assert producer.published == [{"id": "a"}, {"id": "b"}]
     assert channel.acked == [1, 2]
     assert channel.dead_letters == []
     assert channel.unacked == {}
-
-
-def test_replay_waits_for_the_broker_to_confirm_and_marks_messages_mandatory() -> None:
-    channel = FakeChannel([_body("a")])
-
-    _replay(channel)
-
-    assert channel.confirms_enabled
-    assert all(message.mandatory for message in channel.published)
 
 
 def test_replay_logs_structured_events_with_the_ht_id_as_a_field() -> None:
@@ -166,12 +141,11 @@ def test_replay_logs_structured_events_with_the_ht_id_as_a_field() -> None:
 
 
 def test_a_failed_replay_logs_the_ht_id_and_the_error_as_fields() -> None:
-    channel = FakeChannel(
-        [_body("mdp.1")], publish_errors={1: pika.exceptions.ChannelClosed(320, "gone")}
-    )
+    channel = FakeChannel([_body("mdp.1")])
+    producer = FakeProducer(publish_errors={1: PublishConnectionError("gone")})
 
-    with capture_logs() as entries, pytest.raises(pika.exceptions.ChannelClosed):
-        _replay(channel)
+    with capture_logs() as entries, pytest.raises(PublishConnectionError):
+        _replay(channel, producer)
 
     assert_log_entry(entries, event="dlq_replay_failed", ht_id="mdp.1", replayed=0)
 
@@ -179,18 +153,20 @@ def test_a_failed_replay_logs_the_ht_id_and_the_error_as_fields() -> None:
 def test_replay_respects_max() -> None:
     channel = FakeChannel([_body("a"), _body("b"), _body("c")])
 
-    summary = _replay(channel, max_messages=2)
+    producer = FakeProducer()
+
+    summary = _replay(channel, producer, max_messages=2)
 
     assert summary.replayed == 2
-    assert len(channel.published) == 2
+    assert len(producer.published) == 2
     assert channel.dead_letters == [_body("c")]
 
 
 def test_replay_stops_at_the_starting_count_even_if_messages_keep_arriving() -> None:
     """A replayed message that fails again is dead-lettered again; that must not extend the run."""
-    channel = FakeChannel([_body("a")], dead_letter_again=True)
+    channel = FakeChannel([_body("a")])
 
-    summary = _replay(channel)
+    summary = _replay(channel, FakeProducer(dead_letter_again=channel))
 
     assert summary.replayed == 1
     assert channel.get_count == 1
@@ -199,38 +175,55 @@ def test_replay_stops_at_the_starting_count_even_if_messages_keep_arriving() -> 
 
 def test_replay_of_an_empty_dead_letter_queue_does_nothing() -> None:
     channel = FakeChannel([])
+    producer = FakeProducer()
 
-    summary = _replay(channel)
+    summary = _replay(channel, producer)
 
     assert summary.replayed == 0
-    assert channel.published == []
+    assert producer.published == []
 
 
 def test_dry_run_publishes_nothing_and_hands_every_message_back() -> None:
     channel = FakeChannel([_body("a"), _body("b")])
 
-    summary = _replay(channel, dry_run=True)
+    producer = FakeProducer()
+
+    summary = _replay(channel, producer, dry_run=True)
 
     assert summary.replayed == 0
     assert summary.inspected == 2
-    assert channel.published == []
+    assert producer.published == []
     assert channel.acked == []
-    assert not channel.confirms_enabled
     # Both messages are back in the dead-letter queue, in the same order
     assert channel.dead_letters == [_body("a"), _body("b")]
     assert channel.unacked == {}
 
 
+def test_replay_without_a_producer_is_refused_before_reading_any_message() -> None:
+    channel = FakeChannel([_body("a")])
+
+    with pytest.raises(ValueError, match="producer"):
+        replay_dead_letter_messages(cast(Channel, channel), _queue_manager(), None)
+
+    assert channel.get_count == 0
+
+
 @pytest.mark.parametrize(
-    "error", [UnroutableError([]), NackError([]), pika.exceptions.ChannelClosed(320, "gone")]
+    "error",
+    [
+        pytest.param(PublishRefusedError("nacked"), id="refused"),
+        pytest.param(PublishUnroutableError("returned"), id="unroutable"),
+        pytest.param(PublishConnectionError("gone"), id="connection-lost"),
+        pytest.param(MessageTooLargeError("too big"), id="too-large"),
+    ],
 )
 def test_failed_publish_leaves_the_message_in_the_dead_letter_queue_and_stops(
     error: Exception,
 ) -> None:
-    channel = FakeChannel([_body("a"), _body("b"), _body("c")], publish_errors={2: error})
+    channel = FakeChannel([_body("a"), _body("b"), _body("c")])
 
     with pytest.raises(type(error)):
-        _replay(channel)
+        _replay(channel, FakeProducer(publish_errors={2: error}))
 
     assert channel.acked == [1]
     # The failed message is back at the front; the third message was never touched
@@ -239,50 +232,77 @@ def test_failed_publish_leaves_the_message_in_the_dead_letter_queue_and_stops(
     assert channel.get_count == 2
 
 
-def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue() -> None:
-    """With a real RabbitMQ: reject a message so the broker dead-letters it, then replay it."""
-    queue_settings = QueueTestSettings()
-    consumer = ConcreteQueueConsumer(queue_settings)
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"not json", id="invalid-json"),
+        pytest.param(b'["a"]', id="json-list"),
+    ],
+)
+def test_replay_message_that_is_not_json_stays_in_the_dead_letter_queue(body: bytes) -> None:
+    """QueueProducer sends JSON objects only: skip anything else instead of blocking the queue."""
+    channel = FakeChannel([body, _body("b")])
+    producer = FakeProducer()
+
+    with capture_logs() as entries:
+        _replay(channel, producer)
+
+    assert_log_entry(entries, event="dlq_replay_skipped_not_json", ht_id="unknown_id")
+    assert (producer.published, channel.dead_letters, channel.unacked) == (
+        [{"id": "b"}],
+        [body],
+        {},
+    )
+
+
+@pytest.mark.integration
+def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue(
+    make_producer: Callable[..., QueueProducer],
+    make_queue_connection: Callable[..., QueueConnection],
+) -> None:
+    """With a real RabbitMQ: reject messages so the broker dead-letters them, then replay them."""
+    producer = make_producer()
+    consumer = ConcreteQueueConsumer(
+        QueueTestSettings(), make_queue_connection(QueueTestSettings())
+    )
     assert consumer.channel is not None
     channel = consumer.channel
     queue_manager = consumer.queue_manager
-    message: dict[str, Any] = {"id": "mdp.123", "ht_title": "Hello"}
+    messages: list[dict[str, Any]] = [{"id": "mdp.123"}, {"id": "mdp.456"}]
 
     try:
-        consumer.queue_manager.set_up_queue(channel)
-        channel.queue_purge(queue_manager.queue_name)
         channel.queue_purge(queue_manager.dead_letter_queue_name)
+        for message in messages:
+            producer.publish_messages(message)
+        for _ in messages:
+            method_frame, _, _ = channel.basic_get(queue_manager.queue_name, auto_ack=False)
+            assert method_frame is not None
+            assert method_frame.delivery_tag is not None
+            consumer.dead_letter_message(channel, method_frame.delivery_tag)
 
-        channel.basic_publish(
-            exchange=queue_manager.main_exchange_name,
-            routing_key=queue_manager.queue_name,
-            body=json.dumps(message).encode(),
-        )
-        method_frame, _, _ = channel.basic_get(queue_manager.queue_name, auto_ack=False)
-        assert method_frame is not None
-        assert method_frame.delivery_tag is not None
-        consumer.dead_letter_message(channel, method_frame.delivery_tag)
-
-        # The broker moves it to the dead-letter queue right away; wait briefly to be sure
+        # The broker moves them to the dead-letter queue right away; wait briefly to be sure
         for _ in range(20):
             count = channel.queue_declare(queue_manager.dead_letter_queue_name, passive=True)
-            if count.method.message_count == 1:
+            if count.method.message_count == len(messages):
                 break
             time.sleep(0.1)
-        assert count.method.message_count == 1
+        assert count.method.message_count == len(messages)
 
-        summary = replay_dead_letter_messages(channel, queue_manager)
+        summary = replay_dead_letter_messages(channel, queue_manager, producer)
 
-        assert summary.replayed == 1
+        assert summary.replayed == len(messages)
         assert (
             channel.queue_declare(
                 queue_manager.dead_letter_queue_name, passive=True
             ).method.message_count
             == 0
         )
-        _, _, body = channel.basic_get(queue_manager.queue_name, auto_ack=True)
-        assert body is not None
-        assert json.loads(body) == message
+        replayed: list[Any] = []
+        for _ in messages:
+            _, _, body = channel.basic_get(queue_manager.queue_name, auto_ack=True)
+            assert body is not None
+            replayed.append(json.loads(body))
+        assert replayed == messages
     finally:
         channel.queue_purge(queue_manager.queue_name)
         channel.queue_purge(queue_manager.dead_letter_queue_name)
@@ -290,11 +310,8 @@ def test_replay_moves_a_dead_lettered_message_back_to_the_main_queue() -> None:
 
 
 def test_a_failing_nack_does_not_hide_the_original_publish_error() -> None:
-    channel = FakeChannel(
-        [_body("a")],
-        publish_errors={1: pika.exceptions.ChannelClosed(320, "gone")},
-        nack_error=pika.exceptions.ChannelWrongStateError("closed"),
-    )
+    channel = FakeChannel([_body("a")], nack_error=pika.exceptions.ChannelWrongStateError("closed"))
+    producer = FakeProducer(publish_errors={1: PublishConnectionError("gone")})
 
-    with pytest.raises(pika.exceptions.ChannelClosed):
-        _replay(channel)
+    with pytest.raises(PublishConnectionError):
+        _replay(channel, producer)

@@ -5,10 +5,9 @@ from collections.abc import Generator
 from typing import Any
 
 import orjson
-import pika
 from ht_utils.ht_logger import get_ht_logger
+from pika.adapters.thread_safe_connection import Channel
 
-from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_settings import QueueSettings
@@ -22,14 +21,14 @@ class QueueMultipleConsumer(ABC):
     # Wait after consecutive failures that put messages back: 1s, 2s, 4s... up to the cap.
     BACKOFF_BASE_SECONDS = 1.0
     BACKOFF_MAX_SECONDS = 60.0
+    # basic_get returns at once on an empty queue, so wait between polls
+    DEAD_LETTER_POLL_SECONDS = 0.5
 
-    def __init__(
-        self, queue_settings: QueueSettings, queue_connection: QueueConnection | None = None
-    ) -> None:
+    def __init__(self, queue_settings: QueueSettings, queue_connection: QueueConnection) -> None:
         """
         This class is used to consume a batch of messages from the queue
         :param queue_settings: queue configuration object containing queue_name, exchange_name,
-        :param queue_connection: an open connection to share. A new one is opened if not given.
+        :param queue_connection: an open connection. The caller created it and closes it when consuming ends.
 
         Consumer class handles additional attributes like:
         - requeue_message: If True, messages will be requeued to the queue if processing fails, otherwise they
@@ -37,8 +36,8 @@ class QueueMultipleConsumer(ABC):
         - shutdown_on_empty_queue: If True, the consumer will stop consuming messages when the queue is empty
         """
 
-        self.channel_creator = ChannelCreator(queue_settings, queue_connection)
-        self.channel = self.channel_creator.get_channel()
+        self.queue_connection = queue_connection
+        self.channel: Channel | None = self.queue_connection.channel()
 
         self.queue_manager = QueueManager(queue_settings)
 
@@ -89,10 +88,7 @@ class QueueMultipleConsumer(ABC):
         logger.info("Reconnecting to RabbitMQ...")
 
         # Create a new channel
-        new_channel = self.channel_creator.get_channel()
-
-        # Replace the old channel with the new one
-        self.channel = new_channel
+        self.channel = self.queue_connection.channel()
         try:
             # Set up the queue again if needed
             self.queue_manager.set_up_queue(self.channel)
@@ -105,7 +101,6 @@ class QueueMultipleConsumer(ABC):
 
         if not self.channel or self.channel.is_closed:
             logger.warning("Queue setup not ready. Reinitializing channel and setup.")
-            self.channel = self.channel_creator.get_channel()
             self.queue_reconnect()
         if self.channel is None:
             raise RuntimeError("Unable to establish a RabbitMQ channel")
@@ -178,37 +173,36 @@ class QueueMultipleConsumer(ABC):
 
     def consume_dead_letter_messages(
         self,
-        channel: pika.adapters.blocking_connection.BlockingChannel,
+        channel: Channel,
         inactivity_timeout: int = 3,
         queue_name: str = "",
     ) -> Generator[tuple[Any, Any, Any]]:
         """
-         This method consumes messages from the queue.
-        :param channel: The RabbitMQ channel to consume messages from.
-        :param inactivity_timeout: time in seconds to wait for a message before returning None
-        :param queue_name: The name of the queue to consume messages from. If None, it will use the queue name from the configuration.
-        :raises Exception: If there is an error while consuming messages.
-        :return: a generator that yields a dictionary with the method_frame, properties, and body of the message.
-        Always ask if method_frame is None when you use this function
-        We use channel.consume() to consume messages from the queue.
-        RabbitMQ registers the process, creating a consumer tag as an identifier for the consumer.
-        This register is active until you cancel the consumer or close the channel/connection.
-        Inactivity timeout is the time in seconds to wait for a message before returning None, the consumer will
+        Read messages from a queue, one basic_get at a time, until none arrives for inactivity_timeout seconds.
+        The caller acknowledges each message on the same channel it passed in.
+
+        :param channel: The channel to read and acknowledge on. It is used as given: if it is closed, the
+        error is raised, because a message read on another channel could not be acknowledged on this one.
+        :param inactivity_timeout: seconds to wait for a message before yielding (None, None, None) and stopping.
+        The wait starts again each time a message arrives.
+        :param queue_name: The name of the queue to read from.
+        :raises Exception: If basic_get fails (for example, the channel is closed).
+        :return: a generator of (method_frame, properties, body). Always check whether method_frame is None.
         """
         try:
-            if not self.channel or self.channel.is_closed:
-                logger.warning("Queue setup not ready. Reinitializing channel and setup.")
-                self.channel = self.channel_creator.get_channel()
-                self.queue_reconnect()
-
-            # pika-stubs 0.1.3 types consume() as -> None; pika 1.3.2 actually yields (method, properties, body)
-            for method_frame, properties, body in channel.consume(  # type: ignore[func-returns-value, attr-defined]
-                queue_name, auto_ack=False, inactivity_timeout=inactivity_timeout
-            ):
-                if method_frame:
+            deadline = time.monotonic() + inactivity_timeout
+            while True:
+                method_frame, properties, body = channel.basic_get(queue=queue_name, auto_ack=False)
+                if method_frame is not None:
                     yield method_frame, properties, body
-                else:
+                    deadline = time.monotonic() + inactivity_timeout
+                elif time.monotonic() >= deadline:
                     yield None, None, None
+                    return
+                else:
+                    # The deadline may have passed since the check above; sleep() rejects negatives
+                    remaining = max(0.0, deadline - time.monotonic())
+                    time.sleep(min(self.DEAD_LETTER_POLL_SECONDS, remaining))
 
         except Exception as e:
             logger.error(f"Connection Interrupted: {e}")
@@ -228,9 +222,7 @@ class QueueMultipleConsumer(ABC):
             logger.error(f"Something went wrong while consuming messages. {e}")
             return False
 
-    def reject_message(
-        self, used_channel: pika.adapters.blocking_connection.BlockingChannel, basic_deliver: int
-    ) -> None:
+    def reject_message(self, used_channel: Channel, basic_deliver: int) -> None:
         """Rejects a message and either requeues it or sends it to the Dead Letter Queue based on requeue_message flag.
 
         :param used_channel: The RabbitMQ channel to reject the message from
@@ -239,9 +231,7 @@ class QueueMultipleConsumer(ABC):
         """
         used_channel.basic_reject(delivery_tag=basic_deliver, requeue=self.requeue_message)
 
-    def retry_message(
-        self, used_channel: pika.adapters.blocking_connection.BlockingChannel, delivery_tag: int
-    ) -> None:
+    def retry_message(self, used_channel: Channel, delivery_tag: int) -> None:
         """Put a message back on its queue to be tried again, regardless of requeue_message.
 
         Use it when the failure is not the message's fault (e.g. Solr or RabbitMQ is down).
@@ -252,9 +242,7 @@ class QueueMultipleConsumer(ABC):
         """
         used_channel.basic_nack(delivery_tag=delivery_tag, requeue=True)
 
-    def dead_letter_message(
-        self, used_channel: pika.adapters.blocking_connection.BlockingChannel, delivery_tag: int
-    ) -> None:
+    def dead_letter_message(self, used_channel: Channel, delivery_tag: int) -> None:
         """Send a message to the Dead Letter Queue, regardless of requeue_message.
 
         Use it when the message itself can never be processed (e.g. a bad document).
@@ -265,9 +253,7 @@ class QueueMultipleConsumer(ABC):
         """
         used_channel.basic_reject(delivery_tag=delivery_tag, requeue=False)
 
-    def positive_acknowledge(
-        self, used_channel: pika.adapters.blocking_connection.BlockingChannel, delivery_tag: int
-    ) -> None:
+    def positive_acknowledge(self, used_channel: Channel, delivery_tag: int) -> None:
         """Acknowledges a message as successfully processed.
 
         :param used_channel: The RabbitMQ channel to acknowledge the message on
@@ -283,5 +269,4 @@ class QueueMultipleConsumer(ABC):
         logger.info("Time's up! Stopping consumer...")
         if self.channel is not None:
             self.channel.close()
-        if self.channel_creator.connection.queue_connection is not None:
-            self.channel_creator.connection.queue_connection.close()
+        self.queue_connection.close()
