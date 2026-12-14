@@ -1,17 +1,16 @@
 import dataclasses
 import json
+from typing import Any
 
-import pika
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_utils import get_queue_message_id
-from pika.adapters.blocking_connection import BlockingChannel
-from pika.exceptions import AMQPError, NackError, UnroutableError
+from pika.adapters.thread_safe_connection import Channel
+from pika.exceptions import AMQPError
 
 from ht_queue_service.queue_manager import QueueManager
+from ht_queue_service.queue_producer import MessageTooLargeError, PublishError, QueueProducer
 
 logger = get_ht_logger(name=__name__)
-
-DELIVERY_MODE_PERSISTENT = 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -21,38 +20,44 @@ class ReplaySummary:
     inspected: int  # Messages looked at (a dry run only looks)
 
 
-def _ht_id(body: bytes) -> str:
-    """The id of the message, for the logs. Messages are Solr documents, so it is in `id`."""
+def _parse(body: bytes) -> dict[str, Any] | None:  # Any: the document's fields vary
+    """The message as a JSON object, or None when it is anything else."""
     try:
         message = json.loads(body)
     except ValueError:
-        return "unknown_id"
-    return get_queue_message_id(message) if isinstance(message, dict) else "unknown_id"
+        return None
+    return message if isinstance(message, dict) else None
 
 
 def replay_dead_letter_messages(
-    channel: BlockingChannel,
+    channel: Channel,
     queue_manager: QueueManager,
+    producer: QueueProducer | None,
     max_messages: int | None = None,
     dry_run: bool = False,
 ) -> ReplaySummary:
     """Move messages from the dead-letter queue back to the main queue.
 
-    Each message is published to the main exchange first, and acknowledged in the dead-letter
-    queue only after RabbitMQ confirms the publish. If anything fails in between, the message
-    stays in the dead-letter queue. A crash between the publish and the ack can leave a duplicate,
+    Each message is published with the producer first, and acknowledged in the dead-letter queue
+    only after publish_messages returns (RabbitMQ confirmed it). If anything fails in between, the
+    message stays in the dead-letter queue. A message that is not a JSON object cannot be
+    published: it is logged, left in the dead-letter queue, and the replay continues. A crash between the publish and the ack can leave a duplicate,
     which is harmless for indexing: Solr overwrites a document with the same id.
 
     Only as many messages as were in the dead-letter queue at the start are looked at, so a message
     that fails again and is dead-lettered again cannot keep the replay running forever.
 
-    :param channel: An open RabbitMQ channel
-    :param queue_manager: Gives the names of the main queue, its exchange and the dead-letter queue
+    :param channel: An open RabbitMQ channel, used to read the dead-letter queue
+    :param queue_manager: Gives the name of the dead-letter queue
+    :param producer: Publishes to the main queue; may be None for a dry run
     :param max_messages: Replay at most this many messages (None means all of them)
     :param dry_run: Only report which messages would be replayed; leave the dead-letter queue as is
     :raises pika.exceptions.ChannelClosedByBroker: If the dead-letter queue does not exist
-    :raises pika.exceptions.AMQPError: If publishing a message fails (that message is left in place)
+    :raises ValueError: If there is no producer and this is not a dry run
+    :raises PublishError, MessageTooLargeError: If publishing a message fails (it is left in place)
     """
+    if producer is None and not dry_run:
+        raise ValueError("A producer is required unless this is a dry run")
     dead_letter_queue = queue_manager.dead_letter_queue_name
     # passive=True: only look, never create the queue
     status = channel.queue_declare(queue=dead_letter_queue, passive=True)
@@ -60,10 +65,6 @@ def replay_dead_letter_messages(
     limit = (
         in_dead_letter_queue if max_messages is None else min(in_dead_letter_queue, max_messages)
     )
-
-    if not dry_run:
-        # Make basic_publish wait for the broker's confirmation (and raise if it refuses)
-        channel.confirm_delivery()
 
     logger.info(
         "dlq_replay_started",
@@ -76,6 +77,7 @@ def replay_dead_letter_messages(
     inspected = 0
     replayed = 0
     last_tag: int | None = None
+    skipped_tags: list[int] = []
     for _ in range(limit):
         method_frame, _, body = channel.basic_get(queue=dead_letter_queue, auto_ack=False)
         # GetOk always carries a delivery_tag and body; pika-stubs types both Optional.
@@ -86,23 +88,24 @@ def replay_dead_letter_messages(
         last_tag = delivery_tag
         # At runtime the body is bytes; pika-stubs types it as str.
         payload = body.encode() if isinstance(body, str) else body
-        ht_id = _ht_id(payload)
+        message = _parse(payload)
+        # Messages are Solr documents, so the id for the logs is in `id`
+        ht_id = "unknown_id" if message is None else get_queue_message_id(message)
 
         if dry_run:
             logger.info("dlq_replay_would_replay", ht_id=ht_id)
             continue
 
+        if message is None:
+            logger.error("dlq_replay_skipped_not_json", ht_id=ht_id)
+            # Handed back messages that aren't JSON object after the loop: nacked now, basic_get would return it again
+            skipped_tags.append(delivery_tag)
+            continue
+
+        assert producer is not None  # checked on entry; narrows the type for mypy
         try:
-            channel.basic_publish(
-                exchange=queue_manager.main_exchange_name,
-                routing_key=queue_manager.queue_name,
-                body=payload,
-                properties=pika.BasicProperties(
-                    delivery_mode=DELIVERY_MODE_PERSISTENT, content_type="application/json"
-                ),
-                mandatory=True,  # Raise UnroutableError instead of dropping it silently
-            )
-        except (UnroutableError, NackError, AMQPError) as error:
+            producer.publish_messages(message)
+        except (PublishError, MessageTooLargeError, AMQPError) as error:
             # Leave this message in the dead-letter queue and stop. Log first, and do not let a
             # failing nack (e.g. the channel closed) hide the original error.
             logger.error("dlq_replay_failed", ht_id=ht_id, replayed=replayed, error=str(error))
@@ -119,6 +122,9 @@ def replay_dead_letter_messages(
     if dry_run and last_tag is not None:
         # Hand every message we only looked at back to the dead-letter queue
         channel.basic_nack(delivery_tag=last_tag, multiple=True, requeue=True)
+
+    for skipped_tag in skipped_tags:
+        channel.basic_nack(delivery_tag=skipped_tag, requeue=True)
 
     logger.info(
         "dlq_replay_finished",

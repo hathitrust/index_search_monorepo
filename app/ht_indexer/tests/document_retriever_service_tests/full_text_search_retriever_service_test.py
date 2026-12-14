@@ -15,7 +15,7 @@ from conftest import (
     QueueTestSettings,
     close_channel_and_connection,
     drain_ht_ids,
-    ensure_queue_ready_and_purged,
+    purge_queue,
 )
 from document_retriever_service import (
     full_text_search_retriever_service as retriever_service_module,
@@ -29,6 +29,7 @@ from document_retriever_service.full_text_search_retriever_service import (
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
 from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, HTSolrAPI
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
@@ -322,13 +323,16 @@ class TestFullTextRetrieverService:
         get_retriever_service_solr_parameters: dict[str, Any],
         solr_catalog_url: str,
         queue_settings: QueueSettings,
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         """Use case: Check if the message is sent to the queue"""
 
         # Define the consumer instance
-        consumer_instance = ConcreteQueueConsumer(queue_settings)
+        consumer_instance = ConcreteQueueConsumer(
+            queue_settings, make_queue_connection(queue_settings)
+        )
 
-        ensure_queue_ready_and_purged(consumer_instance)
+        purge_queue(consumer_instance)
 
         assert consumer_instance.channel is not None
         logger.info(f"Purging the queue {queue_settings.queue_name} before the test")

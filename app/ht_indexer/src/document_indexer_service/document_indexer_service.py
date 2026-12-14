@@ -5,11 +5,12 @@ from typing import Any
 
 import requests
 from ht_indexer_api.ht_indexer_api import HTSolrAPI
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_utils import get_error_message_by_document, get_queue_message_id
-from pika.adapters.blocking_connection import BlockingChannel
+from pika.adapters.thread_safe_connection import Channel
 
 from .failure_classifier import (
     UNAVAILABLE_STATUS_CODES,
@@ -30,13 +31,18 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
     # long may be dropped by the log system. `docs` always has the full count.
     MAX_LOGGED_IDS = 100
 
-    def __init__(self, solr_api_full_text: HTSolrAPI, queue_settings: QueueSettings):
+    def __init__(
+        self,
+        solr_api_full_text: HTSolrAPI,
+        queue_settings: QueueSettings,
+        queue_connection: QueueConnection,
+    ):
         """Initialize the Document Indexer Queue Service.
         :param solr_api_full_text: The Solr API client for full-text indexing
         :param queue_settings: The object with the queue parameters
+        :param queue_connection: An open connection; the caller closes it
         """
-        # Call the parent class constructor that initializes the connection to the queue
-        super().__init__(queue_settings)
+        super().__init__(queue_settings, queue_connection)
         self.solr_api_full_text = solr_api_full_text
         # How many times a message may be put back after Solr answered its own request with a 5xx
         self.max_retries = queue_settings.max_retries
@@ -61,7 +67,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         self.retry_attempts[key] = self.retry_attempts.get(key, 0) + 1
         return self.retry_attempts[key] > self.max_retries
 
-    def _ack(self, message: dict[str, Any], delivery_tag: int, channel: BlockingChannel) -> None:
+    def _ack(self, message: dict[str, Any], delivery_tag: int, channel: Channel) -> None:
         self.retry_attempts.pop(self._message_key(message), None)
         self.positive_acknowledge(channel, delivery_tag)
 
@@ -127,7 +133,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         message: dict[str, Any],
         delivery_tag: int,
         error: Exception,
-        channel: BlockingChannel,
+        channel: Channel,
         counted: bool = False,
     ) -> None:
         """Leave a message on the original queue to be tried again; the message is not at fault.
@@ -148,7 +154,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         message: dict[str, Any],
         delivery_tag: int,
         error: Exception,
-        channel: BlockingChannel,
+        channel: Channel,
         reason: str = "bad_document",
     ) -> None:
         """Send a message that can never be indexed to the Dead Letter Queue.
@@ -204,7 +210,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         batch: list[dict[str, Any]],
         delivery_tags: list[int],
         error: Exception,
-        channel: BlockingChannel,
+        channel: Channel,
     ) -> bool:
         """Decide what to do with each message after the batch request failed.
         :return: True if every message was acknowledged, False otherwise
@@ -261,8 +267,12 @@ def _solr_cannot_be_used(error: Exception) -> bool:
     return error.response is not None and error.response.status_code in UNAVAILABLE_STATUS_CODES
 
 
-def start_service(solr_api_full_text: HTSolrAPI, queue_settings: QueueSettings) -> bool:
-    document_indexer_queue_service = DocumentIndexerQueueService(solr_api_full_text, queue_settings)
+def start_service(
+    solr_api_full_text: HTSolrAPI, queue_settings: QueueSettings, queue_connection: QueueConnection
+) -> bool:
+    document_indexer_queue_service = DocumentIndexerQueueService(
+        solr_api_full_text, queue_settings, queue_connection
+    )
     logger.info(f"Starting Document Indexer Service with queue: {queue_settings.queue_name}")
     # Start consuming messages from the queue
     return document_indexer_queue_service.start_consuming()
@@ -273,7 +283,14 @@ def main() -> None:
 
     init_args_obj = IndexerServiceArguments(parser)
 
-    if not start_service(init_args_obj.solr_api_full_text, init_args_obj.queue_settings):
+    queue_connection = QueueConnection(init_args_obj.queue_settings)
+    try:
+        consumed = start_service(
+            init_args_obj.solr_api_full_text, init_args_obj.queue_settings, queue_connection
+        )
+    finally:
+        queue_connection.close()
+    if not consumed:
         # The error was already logged by start_consuming; exit non-zero so the orchestrator restarts us
         logger.error("[!] Consumer stopped because of an error. Exiting")
         sys.exit(1)

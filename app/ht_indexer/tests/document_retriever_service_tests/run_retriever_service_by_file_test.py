@@ -23,6 +23,7 @@ from document_retriever_service.full_text_search_retriever_service import (
 from document_retriever_service.ht_status_retriever_service import get_non_processed_ids
 from document_retriever_service.retriever_arguments import RetrieverServiceByFileArguments
 from document_retriever_service.run_retriever_service_by_file import retrieve_documents_by_file
+from ht_queue_service.queue_connection import QueueConnection
 from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.testing import assert_log_entry, capture_logs
@@ -120,6 +121,7 @@ class TestRunRetrieverServiceByFile:
         status_file: str,
         solr_catalog_url: str,
         get_retriever_service_solr_parameters: dict[str, Any],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
 
         queue_settings = QueueTestSettings(queue_name="test_full_test_search_retriever_service")
@@ -137,7 +139,9 @@ class TestRunRetrieverServiceByFile:
             1,
         )
 
-        consumer_instance = ConcreteQueueConsumer(queue_settings)
+        consumer_instance = ConcreteQueueConsumer(
+            queue_settings, make_queue_connection(queue_settings)
+        )
         assert consumer_instance.channel is not None
 
         # Service to consume the messages

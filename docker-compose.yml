@@ -147,7 +147,7 @@ services:
       mysql-sdr: *healthy
     tty: true
     stdin_open: true
-    environment: *env_indexer
+    environment: *env_common_indexer
     command: ["/workspace/.venv/bin/python", "-m" ,"document_generator.document_generator_service" ]
   document-indexer:
     profiles: [ ht-indexer ]
