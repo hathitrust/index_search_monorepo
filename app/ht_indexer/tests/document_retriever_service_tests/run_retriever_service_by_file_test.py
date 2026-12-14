@@ -24,8 +24,8 @@ from document_retriever_service.ht_status_retriever_service import get_non_proce
 from document_retriever_service.retriever_arguments import RetrieverServiceByFileArguments
 from document_retriever_service.run_retriever_service_by_file import retrieve_documents_by_file
 from ht_queue_service.queue_connection import QueueConnection
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.testing import assert_log_entry, capture_logs
 
 logger = get_ht_logger(name=__name__)
@@ -59,11 +59,7 @@ def run(tmp_path: Path) -> SimpleNamespace:
             summary = retrieve_documents_by_file(
                 MagicMock(),
                 "item",
-                SolrConnectionParameters(
-                    url="http://solr",
-                    username="solr_user",
-                    password="solr_password",
-                ),
+                MagicMock(),
                 {},
                 input_file,
                 tmp_path / "status.txt",
@@ -119,8 +115,7 @@ class TestRunRetrieverServiceByFile:
         self,
         get_input_file: Path,
         status_file: str,
-        solr_catalog_url: str,
-        get_retriever_service_solr_parameters: dict[str, Any],
+        get_retriever_service_solr_query_parameters: dict[str, Any],
         make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
 
@@ -129,10 +124,8 @@ class TestRunRetrieverServiceByFile:
         retrieve_documents_by_file(
             queue_settings,
             "item",
-            SolrConnectionParameters(
-                url=solr_catalog_url, username="solr_user", password="solr_password"
-            ),
-            get_retriever_service_solr_parameters,
+            HTSolrConnection.catalog_search(),
+            get_retriever_service_solr_query_parameters,
             get_input_file,
             status_file,
             False,
@@ -284,11 +277,7 @@ class TestRetrieveDocumentsByFileStoppedRun:
             summary = retrieve_documents_by_file(
                 MagicMock(),
                 "item",
-                SolrConnectionParameters(
-                    url="http://solr",
-                    username="solr_user",
-                    password="solr_password",
-                ),
+                MagicMock(),
                 {},
                 input_file,
                 tmp_path / "status.txt",
@@ -373,11 +362,7 @@ class TestRetrieveDocumentsByFileSummary:
                 retrieve_documents_by_file(
                     MagicMock(),
                     "record",
-                    SolrConnectionParameters(
-                        url="http://solr",
-                        username="solr_user",
-                        password="solr_password",
-                    ),
+                    MagicMock(),
                     {},
                     input_file,
                     tmp_path / "status.txt",

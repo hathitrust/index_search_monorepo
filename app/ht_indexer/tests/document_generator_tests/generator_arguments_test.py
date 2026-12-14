@@ -7,8 +7,6 @@ import pytest
 from document_generator.generator_arguments import GeneratorServiceArguments
 from ht_queue_service.queue_producer import QueueProducer
 
-SOLR_URL = "http://solr-lss-dev:8983/solr/core-x/"
-
 
 @pytest.fixture
 def mock_external_services(fake_pika_connection: MagicMock) -> Generator[MagicMock]:

@@ -6,8 +6,8 @@ from argparse import ArgumentParser
 import pandas as pd
 from ht_full_text_search.ht_full_text_searcher import HTFullTextSearcher
 from ht_search.ht_query.ht_full_text_query import HTFullTextQuery
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -112,7 +112,7 @@ if __name__ == "__main__":
 
         # Create the search object
         ht_full_search = HTFullTextSearcher(
-            solr_conn_params=ht_env_config.solr_full_text_ro,
+            solr_conn=HTSolrConnection.full_text_search(),
             ht_search_query=Q,
             environment=args.env,
         )

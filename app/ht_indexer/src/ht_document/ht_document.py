@@ -9,7 +9,7 @@ from pypairtree import pairtree
 logger = get_ht_logger(name=__name__)
 
 
-class HtDocument:
+class HTDocument:
     """
     The class manages the basic information we need to process a document
     * ht_id
@@ -27,8 +27,8 @@ class HtDocument:
 
         self.document_id = document_id
 
-        self.namespace = HtDocument.get_namespace(document_id)
-        self.obj_id = HtDocument.get_object_id(document_id)
+        self.namespace = HTDocument.get_namespace(document_id)
+        self.obj_id = HTDocument.get_object_id(document_id)
 
         # If there are special characters in the document_id, the file will be load in the local
         # environment with a different name

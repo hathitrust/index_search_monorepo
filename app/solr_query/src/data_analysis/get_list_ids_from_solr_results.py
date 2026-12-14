@@ -5,8 +5,8 @@ from pathlib import Path
 
 from ht_search.config_files import config_files_path
 from ht_search.export_all_results import SolrExporter
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -41,20 +41,21 @@ def main():
     args = parser.parse_args()
 
     # Default parameters are for full-text search
-    solr_params = ht_env_config.solr_full_text_ro
-    config_files = "full_text_search"
-    conf_query = "ocr"
 
     # Overwrite default parameter for Catalog search
     if args.cluster_name == "catalog":
-        solr_params = ht_env_config.solr_catalog_ro
+        solr_conn = HTSolrConnection.catalog_search()
         config_files = "catalog_search"
         conf_query = "all"
+    else:
+        solr_conn = HTSolrConnection.full_text_search()
+        config_files = "full_text_search"
+        conf_query = "ocr"
 
     query_config_file_path = Path(config_files_path, f"{config_files}/config_query.yaml")
 
     query = "*:*"
-    solr_exporter = SolrExporter(solr_params, args.env)
+    solr_exporter = SolrExporter(solr_conn, args.env)
     # '"good"'
     list_documents = []
     for x in solr_exporter.run_query_term_cursor(

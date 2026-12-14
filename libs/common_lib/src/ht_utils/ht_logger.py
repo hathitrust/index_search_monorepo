@@ -6,15 +6,15 @@ import structlog
 from ht_utils.ht_env_config import ht_env_config
 
 
-class HtLogger(structlog.PrintLogger):
+class HTLogger(structlog.PrintLogger):
     def __init__(self, name: str) -> None:
         self.name = name
         super().__init__()
 
 
-class HtLoggerFactory(structlog.PrintLoggerFactory):
-    def __call__(self, name: str) -> HtLogger:
-        return HtLogger(name)
+class HTLoggerFactory(structlog.PrintLoggerFactory):
+    def __call__(self, name: str) -> HTLogger:
+        return HTLogger(name)
 
 
 _LOG_LEVEL = logging.getLevelNamesMapping()[ht_env_config.log_level.upper()]
@@ -35,7 +35,7 @@ structlog.configure(
         structlog.processors.TimeStamper(fmt="iso"),
         structlog.processors.JSONRenderer(),
     ],
-    logger_factory=HtLoggerFactory(),
+    logger_factory=HTLoggerFactory(),
     wrapper_class=structlog.make_filtering_bound_logger(_LOG_LEVEL),
 )
 

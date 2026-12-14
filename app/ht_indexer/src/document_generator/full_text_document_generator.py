@@ -8,11 +8,11 @@ from typing import Any
 import lxml.etree
 
 # root imports
-from ht_document.ht_document import HtDocument
+from ht_document.ht_document import HTDocument
 
 # utils
 from ht_utils.ht_logger import get_ht_logger
-from ht_utils.ht_mysql import HtMysql
+from ht_utils.ht_mysql import HTMysql
 from ht_utils.text_processor import string_preparation
 
 # relative imports
@@ -48,7 +48,7 @@ def extract_fields_from_mets_file(ht_id: str, doc_source_path: str) -> dict[str,
 
 
 class FullTextDocumentGenerator:
-    def __init__(self, db_conn: HtMysql):
+    def __init__(self, db_conn: HTMysql):
         self.mysql_data_extractor = MysqlMetadataExtractor(db_conn)
 
     @staticmethod
@@ -166,11 +166,11 @@ class FullTextDocumentGenerator:
         return xml.sax.saxutils.quoteattr(all_fields)
 
     def make_full_text_search_document(
-        self, doc: HtDocument, doc_metadata: dict[str, Any]
+        self, doc: HTDocument, doc_metadata: dict[str, Any]
     ) -> dict[str, Any]:
         # TODO Check exception if doc_id is None
         """
-        Receive the HtDocument object and the metadata from the Catalog API and generate the full text search entry
+        Receive the HTDocument object and the metadata from the Catalog API and generate the full text search entry
         :param doc:
         :param doc_metadata:
         :return: a dictionary with the full text search entry

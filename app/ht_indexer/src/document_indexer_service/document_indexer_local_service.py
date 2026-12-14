@@ -6,13 +6,8 @@ import os
 from time import sleep
 
 import requests
-from ht_indexer_api.ht_indexer_api import (
-    DEFAULT_READ_TIMEOUT_SECONDS,
-    HTSolrAPI,
-    positive_seconds,
-)
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -21,15 +16,8 @@ SLEEP_SECONDS = 3
 
 
 class DocumentIndexerLocalService:
-    def __init__(self, solr_api_full_text: HTSolrAPI):
-        self.solr_api_full_text = solr_api_full_text
-
-    def indexing_documents(self, path: str, list_documents: list[str]) -> requests.Response:
-        # Call API
-        response = self.solr_api_full_text.index_documents_by_file(
-            path, list_documents=list_documents
-        )
-        return response
+    def __init__(self, solr_conn: HTSolrConnection):
+        self.solr_conn = solr_conn
 
     @staticmethod
     def _log_failure(file: str, error: OSError) -> None:
@@ -77,9 +65,7 @@ class DocumentIndexerLocalService:
                 # that Solr rejects stays in the folder without holding back the others.
                 for file in json_files:
                     try:
-                        response = self.indexing_documents(
-                            document_local_path, list_documents=[file]
-                        )
+                        response = self.solr_conn.index_documents_from_file(file)
                         logger.info(f"Index operation status: {response.status_code}")
                         self.clean_up_folder(document_local_path, [file])
                     except requests.exceptions.HTTPError as error:
@@ -121,20 +107,11 @@ def main() -> None:
         default=None,
     )
 
-    parser.add_argument(
-        "--solr_timeout",
-        type=positive_seconds,
-        default=DEFAULT_READ_TIMEOUT_SECONDS,
-        help="Seconds to wait for Solr to send data before a request fails (default: "
-        f"{DEFAULT_READ_TIMEOUT_SECONDS:g}). Requests with commit=true can stay silent while Solr "
-        "commits, so raise it for big files.",
-    )
-
     args = parser.parse_args()
 
-    solr_api_full_text = HTSolrAPI(ht_env_config.solr_full_text_rw, read_timeout=args.solr_timeout)
+    solr_conn = HTSolrConnection.full_text_indexer()
 
-    document_indexer_service = DocumentIndexerLocalService(solr_api_full_text)
+    document_indexer_service = DocumentIndexerLocalService(solr_conn)
 
     document_indexer_service.indexer_service(args.document_local_path)
 

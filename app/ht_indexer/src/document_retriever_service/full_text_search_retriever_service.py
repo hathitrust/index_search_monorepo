@@ -10,12 +10,11 @@ from typing import Any
 
 import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
-from ht_indexer_api.ht_indexer_api import DEFAULT_READ_TIMEOUT_SECONDS, HTSolrAPI
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
-from ht_utils.ht_env_config import SolrConnectionParameters
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import (
     get_error_message_by_document,
     get_general_error_message,
@@ -97,6 +96,7 @@ class ChunkMetadata:
     failed: dict[str, str] = field(default_factory=dict)  # ht_id -> error message
 
 
+# TODO consider renaming? DocumentRetrieverQueueService? CatalogRetrieverQueueService?
 class FullTextSearchRetrieverQueueService:
     """
     This class is responsible to retrieve the documents from the Catalog and generate the full text search entry
@@ -111,18 +111,12 @@ class FullTextSearchRetrieverQueueService:
     def __init__(
         self,
         queue_settings: QueueSettings,
-        solr_conn_params: SolrConnectionParameters,
-        solr_retriever_query_params: dict[str, Any] | None = None,
-        solr_timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
+        solr_conn: HTSolrConnection,
+        solr_retriever_query_params: dict[str, Any],
     ):
 
-        self.solr_conn_params = solr_conn_params
-
-        # TODO solr_host -> solr_url ?
-        self.solr_host = solr_conn_params.url
-
         self.solr_retriever_query_params = solr_retriever_query_params
-        self.solr_timeout = solr_timeout
+        self.solr_connection = solr_conn
 
         # Queue configuration
         self.queue_settings = queue_settings
@@ -209,35 +203,21 @@ class FullTextSearchRetrieverQueueService:
 
         return PublishCounts(published=published, failed=failed)
 
-    def retrieve_documents_from_solr(
-        self, solr_query: str, solr_retriever: HTSolrAPI
-    ) -> requests.Response:
+    def retrieve_documents_from_solr(self, solr_query: str) -> requests.Response:
         """Function to retrieve documents from Solr
         :param solr_query:
-        :param solr_retriever: HTSolrAPI object
         :return: response from Solr
         """
 
-        if self.solr_retriever_query_params is None:
-            raise RuntimeError("solr_retriever_query_params is required")
-
-        # FIXME HTSolrAPI should already know the host; we shouldn't have to
-        # set it separately here
-        if self.solr_host is None:
-            raise RuntimeError("solr_host is required")
         chunk_solr_params = copy.deepcopy(self.solr_retriever_query_params)
 
         chunk_solr_params["fq"] = solr_query
 
-        response = solr_retriever.send_solr_request(
-            solr_host=f"{self.solr_host.rstrip('/')}/query", solr_params=chunk_solr_params
-        )
-        if response.status_code != 200:
-            logger.error(f"Error {response.status_code} in query: {solr_query}")
-            raise requests.exceptions.RequestException(
-                f"Error {response.status_code} in query: {solr_query}"
-            )
-        return response
+        try:
+            return self.solr_connection.query_stream(chunk_solr_params)
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Error in query: {e}")
+            raise e
 
     @staticmethod
     def generate_chunk_metadata(
@@ -331,15 +311,11 @@ class FullTextSearchRetrieverQueueService:
 
         if self.queue_settings is None:
             raise RuntimeError("queue_settings is required")
-        if self.solr_host is None:
-            raise RuntimeError("solr_host is required")
 
         # Create a connection to the queue to produce messages
         queue_producer = FullTextSearchRetrieverQueueService.get_queue_producer(self.queue_settings)
 
         try:
-            solr_retriever = HTSolrAPI(self.solr_conn_params, read_timeout=self.solr_timeout)
-
             counts = PublishCounts()
             processed = 0
 
@@ -355,7 +331,7 @@ class FullTextSearchRetrieverQueueService:
 
                 # Retrieve the documents from Solr
                 try:
-                    response = self.retrieve_documents_from_solr(query, solr_retriever)
+                    response = self.retrieve_documents_from_solr(query)
                 except requests.exceptions.RequestException as e:
                     raise SolrRetrievalError(
                         f"Solr request failed after {processed} of {len(initial_documents)} ids: {e}",
@@ -481,9 +457,8 @@ def main() -> None:
 
     document_retriever_service = FullTextSearchRetrieverQueueService(
         init_args_obj.queue_settings,
-        init_args_obj.solr_catalog_conn_params,
+        init_args_obj.solr_catalog_conn,
         init_args_obj.solr_retriever_query_params,
-        init_args_obj.solr_timeout,
     )
 
     by_field = init_args_obj.query_field

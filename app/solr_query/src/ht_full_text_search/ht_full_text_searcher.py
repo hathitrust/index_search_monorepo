@@ -4,8 +4,8 @@ from argparse import ArgumentParser
 
 from ht_search.ht_query.ht_full_text_query import HTFullTextQuery
 from ht_search.ht_searcher.ht_searcher import HTSearcher
-from ht_utils.ht_env_config import SolrConnectionParameters, ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 logger = get_ht_logger(name=__name__)
 
@@ -17,12 +17,12 @@ LS::Operation::Search ==> it contains all the logic about interleaved adn A/B te
 class HTFullTextSearcher(HTSearcher):
     def __init__(
         self,
-        solr_conn_params: SolrConnectionParameters,
+        solr_conn: HTSolrConnection,
         ht_search_query: HTFullTextQuery = None,
         environment: str = "dev",
     ):
         super().__init__(
-            solr_conn_params=solr_conn_params,
+            solr_conn=solr_conn,
             ht_search_query=ht_search_query,
             environment=environment,
         )
@@ -116,7 +116,7 @@ if __name__ == "__main__":
 
     # Create a full text searcher object
     ht_full_search = HTFullTextSearcher(
-        solr_conn_params=ht_env_config.solr_full_text_ro, ht_search_query=Q, environment=args.env
+        solr_conn=HTSolrConnection.full_text_search, ht_search_query=Q, environment=args.env
     )
 
     filter_dict = {}

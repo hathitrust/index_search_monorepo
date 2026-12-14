@@ -4,8 +4,8 @@ from argparse import ArgumentParser
 from statistics import mean, median
 
 from ht_search.export_all_results import SolrExporter
-from ht_utils.ht_env_config import ht_env_config
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 
 current = os.path.dirname(os.path.abspath(__file__))
 parent = os.path.dirname(current)
@@ -45,16 +45,15 @@ def main():
     logger.info("Starting Solr Query Performance Test...")
     start_time = time.time()
 
-    # Default parameters are for full-text search
-    solr_params = ht_env_config.solr_full_text_ro
-    config_files = "full_text_search"
-    conf_query = "ocr"
-
-    # Overwrite default parameter for Catalog search
     if args.cluster_name == "catalog":
-        solr_params = ht_env_config.solr_catalog_ro
+        solr_conn = HTSolrConnection.catalog_search()
         config_files = "catalog_search"
         conf_query = "titleonly"
+    else:
+        # Default parameters are for full-text search
+        solr_conn = HTSolrConnection.full_text_search()
+        config_files = "full_text_search"
+        conf_query = "ocr"
 
     while time.time() - start_time < test_duration:
         # TODO: Generate a random Solr query using different kind of queries and parameters
@@ -67,7 +66,7 @@ def main():
         )
 
         query = "health"
-        solr_exporter = SolrExporter(solr_params, args.env)
+        solr_exporter = SolrExporter(solr_conn, args.env)
         # '"good"'
         for x in solr_exporter.run_query_term_cursor(
             query, query_config_file_path, conf_query=conf_query

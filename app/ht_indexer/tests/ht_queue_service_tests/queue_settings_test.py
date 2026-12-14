@@ -10,6 +10,8 @@ from pydantic_settings import SettingsConfigDict
 
 class QueueTestSettingsFromYaml(QueueSettings):
     model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
         env_prefix="RABBITMQ_TEST_",
     )
 

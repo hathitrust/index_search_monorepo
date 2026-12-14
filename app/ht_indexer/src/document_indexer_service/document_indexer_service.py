@@ -4,11 +4,11 @@ import time
 from typing import Any
 
 import requests
-from ht_indexer_api.ht_indexer_api import HTSolrAPI
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
+from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import get_error_message_by_document, get_queue_message_id
 from pika.adapters.thread_safe_connection import Channel
 
@@ -33,17 +33,19 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
 
     def __init__(
         self,
-        solr_api_full_text: HTSolrAPI,
+        solr_conn: HTSolrConnection,
         queue_settings: QueueSettings,
         queue_connection: QueueConnection,
     ):
         """Initialize the Document Indexer Queue Service.
-        :param solr_api_full_text: The Solr API client for full-text indexing
+        :param solr_conn: The Solr connection for full-text indexing
         :param queue_settings: The object with the queue parameters
         :param queue_connection: An open connection; the caller closes it
         """
+        # Call the parent class constructor that initializes the connection to the queue
         super().__init__(queue_settings, queue_connection)
-        self.solr_api_full_text = solr_api_full_text
+        self.solr_conn = solr_conn
+
         # How many times a message may be put back after Solr answered its own request with a 5xx
         self.max_retries = queue_settings.max_retries
         # Failed attempts per message, kept in memory only: it starts again from zero on restart.
@@ -95,7 +97,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
     def _index(self, documents: list[dict[str, Any]]) -> None:
         """Send documents to Solr in one request. Raises if the request or the response fails."""
         start_time = time.time()
-        response = self.solr_api_full_text.index_documents(documents)
+        response = self.solr_conn.index_documents(documents)
 
         for i in documents:
             self.logger.info("document_indexed", ht_id=get_queue_message_id(i))
@@ -268,11 +270,12 @@ def _solr_cannot_be_used(error: Exception) -> bool:
 
 
 def start_service(
-    solr_api_full_text: HTSolrAPI, queue_settings: QueueSettings, queue_connection: QueueConnection
+    solr_conn: HTSolrConnection, queue_settings: QueueSettings, queue_connection: QueueConnection
 ) -> bool:
     document_indexer_queue_service = DocumentIndexerQueueService(
-        solr_api_full_text, queue_settings, queue_connection
+        solr_conn, queue_settings, queue_connection
     )
+
     logger.info(f"Starting Document Indexer Service with queue: {queue_settings.queue_name}")
     # Start consuming messages from the queue
     return document_indexer_queue_service.start_consuming()
@@ -286,7 +289,7 @@ def main() -> None:
     queue_connection = QueueConnection(init_args_obj.queue_settings)
     try:
         consumed = start_service(
-            init_args_obj.solr_api_full_text, init_args_obj.queue_settings, queue_connection
+            init_args_obj.solr_conn, init_args_obj.queue_settings, queue_connection
         )
     finally:
         queue_connection.close()
