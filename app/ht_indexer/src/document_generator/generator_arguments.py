@@ -71,7 +71,7 @@ class GeneratorServiceArguments:
         self.tgt_local: bool = self.args.tgt_local
         self.tgt_queue_producer: QueueProducer | None = None
         # Shared by the consumer and the producer. None with --tgt_local: there is no producer,
-        # so the consumer opens its own connection
+        # so main() opens the connection for the consumer
         self.queue_connection: QueueConnection | None = None
 
         # MySql connection

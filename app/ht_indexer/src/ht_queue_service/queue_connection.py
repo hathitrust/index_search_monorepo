@@ -36,6 +36,7 @@ class QueueConnection:
         )
         self.host = queue_settings.host
         self.heartbeat = queue_settings.heartbeat
+        self.max_message_size = queue_settings.max_message_size
         self.queue_connection: Connection | None = self._connect()
 
         # Thread-safe channel creation for multi-threaded environments
@@ -49,6 +50,8 @@ class QueueConnection:
                     host=self.host,
                     credentials=self.credentials,
                     heartbeat=self.heartbeat,
+                    # pika drops a connection on a message above 64 MiB unless told otherwise
+                    max_inbound_message_body_size=self.max_message_size,
                     # pika-stubs 0.1.3 types this as numbers.Real, which mypy never matches to int/float;
                     # pika accepts a number of seconds
                     blocked_connection_timeout=300,  # type: ignore[arg-type]

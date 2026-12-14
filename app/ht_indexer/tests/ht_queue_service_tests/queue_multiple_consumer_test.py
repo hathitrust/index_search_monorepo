@@ -1,24 +1,34 @@
 import json
+import time
 from collections import defaultdict
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
-from conftest import QueueTestSettings, close_channel_and_connection, ensure_queue_ready_and_purged
+from conftest import QueueTestSettings, close_channel_and_connection, purge_queue
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_producer import QueueProducer
-from ht_queue_service.queue_settings import QueueSettings
+from ht_queue_service.queue_settings import DEFAULT_MAX_MESSAGE_SIZE_BYTES, QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.testing import capture_logs
 
 logger = get_ht_logger(name=__name__)
 
+SEVENTY_MIB = 70 * 1024 * 1024
+
 # TODO refactor repetitive setup here into a fixture?
 
 
 class HTMultipleConsumerServiceConcrete(QueueMultipleConsumer):
-    def __init__(self, queue_settings: QueueSettings, max_redelivery: int = 3):
-        super().__init__(queue_settings)
+    def __init__(
+        self,
+        queue_settings: QueueSettings,
+        queue_connection: QueueConnection,
+        max_redelivery: int = 3,
+    ):
+        super().__init__(queue_settings, queue_connection)
 
         self.consume_one_message: list[dict[str, Any]] = []
         # These two variables are used to track the redelivery count and seen messages
@@ -113,7 +123,10 @@ def list_messages() -> list[dict[str, Any]]:
 
 class TestHTMultipleQueueConsumer:
     def test_start_consuming_false_on_failure(
-        self, one_message: dict[str, Any], make_producer: Callable[..., QueueProducer]
+        self,
+        one_message: dict[str, Any],
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         """Verify that `start_consuming` returns False on error"""
         queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
@@ -124,7 +137,9 @@ class TestHTMultipleQueueConsumer:
         producer_instance.publish_messages(one_message)
 
         # Create our failing consumer instance
-        multiple_consumer_instance = TestStartConsumingFail(queue_settings)
+        multiple_consumer_instance = TestStartConsumingFail(
+            queue_settings, make_queue_connection(queue_settings)
+        )
 
         # This subclass deliberately raises in `consume_batch` and we expect
         # the exception to be caught, "something went wrong" log message and `False` return
@@ -137,24 +152,45 @@ class TestHTMultipleQueueConsumer:
             )
         close_channel_and_connection(multiple_consumer_instance)
 
+    @pytest.mark.parametrize(
+        "max_message_size, padding",
+        [
+            pytest.param(DEFAULT_MAX_MESSAGE_SIZE_BYTES, 0, id="small-message"),
+            # Above pika's 64 MiB inbound default: only works if the connection takes its limit
+            # from max_message_size. Marked integration because it moves 70 MiB through the broker.
+            pytest.param(
+                SEVENTY_MIB, SEVENTY_MIB - 1024, id="70-mib-message", marks=pytest.mark.integration
+            ),
+        ],
+    )
     def test_queue_consume_message(
-        self, one_message: dict[str, Any], make_producer: Callable[..., QueueProducer]
+        self,
+        one_message: dict[str, Any],
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
+        max_message_size: int,
+        padding: int,
     ) -> None:
         """Test for consuming a message from the queue
         One message is published and consumed, then at the end of the test the queue is empty
         """
 
-        queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
+        queue_settings = QueueTestSettings(
+            shutdown_on_empty_queue=True, max_message_size=max_message_size
+        )
+        one_message = {**one_message, "ht_title": "x" * padding}
 
         # Create a producer instance to publish the message
-        producer_instance = make_producer(queue_name=queue_settings.queue_name)
+        producer_instance = make_producer(
+            queue_name=queue_settings.queue_name, max_message_size=max_message_size
+        )
 
         # Publish the message to the queue
         producer_instance.publish_messages(one_message)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
-            queue_settings, max_redelivery=1
+            queue_settings, make_queue_connection(queue_settings), max_redelivery=1
         )
 
         logger.info(
@@ -174,13 +210,15 @@ class TestHTMultipleQueueConsumer:
         logger.info("Closing the channel and connection for the consumer instance")
         close_channel_and_connection(multiple_consumer_instance)
 
-    def test_queue_consume_message_empty(self) -> None:
+    def test_queue_consume_message_empty(
+        self, make_queue_connection: Callable[..., QueueConnection]
+    ) -> None:
         """Test for consuming a message from an empty queue"""
         queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
-            queue_settings, max_redelivery=1
+            queue_settings, make_queue_connection(queue_settings), max_redelivery=1
         )
 
         assert multiple_consumer_instance.start_consuming()
@@ -195,8 +233,70 @@ class TestHTMultipleQueueConsumer:
         logger.info("Closing the channel and connection for the consumer instance")
         close_channel_and_connection(multiple_consumer_instance)
 
+    @pytest.mark.parametrize(
+        "channel_outcome",
+        [
+            pytest.param(None, id="connection-closed"),
+            pytest.param(RuntimeError("Failed to create channel"), id="channel-creation-fails"),
+        ],
+    )
+    def test_start_consuming_false_when_no_channel_can_be_opened(
+        self, fake_queue_connection: MagicMock, channel_outcome: RuntimeError | None
+    ) -> None:
+        consumer = HTMultipleConsumerServiceConcrete(QueueTestSettings(), fake_queue_connection)
+        # The broker closes the channel; QueueConnection.channel() then returns None (closed
+        # connection) or raises RuntimeError, and the consumer must not open its own connection
+        fake_queue_connection.channels[0].is_closed = True
+        fake_queue_connection.channel.side_effect = channel_outcome
+        fake_queue_connection.channel.return_value = None
+
+        consumed = consumer.start_consuming()
+
+        assert not consumed
+
+    def test_consume_dead_letter_messages_empty_queue_yields_none_after_timeout(
+        self, make_queue_connection: Callable[..., QueueConnection]
+    ) -> None:
+        queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
+        consumer = HTMultipleConsumerServiceConcrete(
+            queue_settings, make_queue_connection(queue_settings)
+        )
+        purge_queue(consumer)
+        assert consumer.channel is not None
+
+        started = time.monotonic()
+        results = list(
+            consumer.consume_dead_letter_messages(
+                consumer.channel,
+                inactivity_timeout=1,
+                queue_name=consumer.queue_manager.queue_name,
+            )
+        )
+        elapsed = time.monotonic() - started
+
+        assert (results, elapsed >= 1) == ([(None, None, None)], True)
+
+    def test_consume_dead_letter_messages_deadline_passing_before_sleep_yields_none(
+        self, fake_queue_connection: MagicMock
+    ) -> None:
+        """The thread can be preempted between the deadline check and the sleep."""
+        consumer = HTMultipleConsumerServiceConcrete(QueueTestSettings(), fake_queue_connection)
+        channel = MagicMock()
+        channel.basic_get.return_value = (None, None, None)
+        # Readings: set the deadline (1.0), check it, compute the sleep (too late), check again
+        clock = MagicMock(sleep=time.sleep)
+        clock.monotonic.side_effect = [0.0, 0.9, 1.1, 1.2]
+
+        with patch("ht_queue_service.queue_multiple_consumer.time", clock):
+            results = list(consumer.consume_dead_letter_messages(channel, inactivity_timeout=1))
+
+        assert results == [(None, None, None)]
+
     def test_queue_requeue_message_requeue_false(
-        self, list_messages: list[dict[str, Any]], make_producer: Callable[..., QueueProducer]
+        self,
+        list_messages: list[dict[str, Any]],
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         """Test for re-queueing a message from the queue, an error is raised, and all the 10 messages is routed
         to the dead letter queue and discarded from the main queue
@@ -210,13 +310,13 @@ class TestHTMultipleQueueConsumer:
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
-            queue_settings, max_redelivery=1
+            queue_settings, make_queue_connection(queue_settings), max_redelivery=1
         )
-        ensure_queue_ready_and_purged(multiple_consumer_instance)
+        purge_queue(multiple_consumer_instance)
         assert multiple_consumer_instance.channel is not None
 
         # Create a new channel for the dead letter queue
-        dlx_channel = multiple_consumer_instance.channel_creator.get_channel()
+        dlx_channel = multiple_consumer_instance.queue_connection.channel()
         assert dlx_channel is not None
         # Clean up the dead letter queue
         dlx_channel.queue_purge(f"{multiple_consumer_instance.queue_manager.queue_name}_dlq")
@@ -282,7 +382,10 @@ class TestHTMultipleQueueConsumer:
         close_channel_and_connection(multiple_consumer_instance)
 
     def test_queue_requeue_message_requeue_true(
-        self, list_messages: list[dict[str, Any]], make_producer: Callable[..., QueueProducer]
+        self,
+        list_messages: list[dict[str, Any]],
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         """Test for re-queueing a message from the queue, an error is raised, and instead of routing the message
         to the dead letter queue, it is requeue to the main queue
@@ -297,7 +400,7 @@ class TestHTMultipleQueueConsumer:
         # Create a consumer instance to consume the message
         max_redelivery = 3
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
-            queue_settings, max_redelivery=max_redelivery
+            queue_settings, make_queue_connection(queue_settings), max_redelivery=max_redelivery
         )
         assert multiple_consumer_instance.channel is not None
 
@@ -328,12 +431,14 @@ class TestHTMultipleQueueConsumer:
         logger.info("Closing the channel and connection for the main queue")
         close_channel_and_connection(multiple_consumer_instance)
 
-    def test_batch_sleep_calls_logger_once(self) -> None:
+    def test_batch_sleep_calls_logger_once(
+        self, make_queue_connection: Callable[..., QueueConnection]
+    ) -> None:
         queue_settings = QueueTestSettings(shutdown_on_empty_queue=True)
 
         # Create a consumer instance to consume the message
         multiple_consumer_instance = HTMultipleConsumerServiceConcrete(
-            queue_settings, max_redelivery=1
+            queue_settings, make_queue_connection(queue_settings), max_redelivery=1
         )
 
         with capture_logs() as entries:

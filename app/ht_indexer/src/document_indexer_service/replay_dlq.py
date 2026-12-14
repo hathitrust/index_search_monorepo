@@ -58,10 +58,15 @@ def main() -> None:
         if channel is None:
             logger.error("Unable to establish a RabbitMQ channel")
             sys.exit(1)
+        queue_manager = QueueManager(queue_settings)
+        # QueueProducer declares missing queues, so a missing dead-letter queue must fail first;
+        # otherwise it is created and reported as empty. A dry run must not declare anything.
+        channel.queue_declare(queue=queue_manager.dead_letter_queue_name, passive=True)
+        producer = None if args.dry_run else QueueProducer(queue_settings, queue_connection)
         replay_dead_letter_messages(
             channel,
-            QueueManager(queue_settings),
-            QueueProducer(queue_settings, queue_connection),
+            queue_manager,
+            producer,
             max_messages=args.max,
             dry_run=args.dry_run,
         )

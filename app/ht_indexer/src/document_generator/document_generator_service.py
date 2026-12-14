@@ -34,7 +34,8 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         tgt_queue_producer: QueueProducer | None,
         document_repository: str = "pairtree",
         tgt_local: bool = False,
-        queue_connection: QueueConnection | None = None,
+        *,
+        queue_connection: QueueConnection,
     ):
         """
         This class is responsible to retrieve from the queue a message with metadata at item level and generate
@@ -46,7 +47,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
         :param tgt_local: Indicates if the document will be published in a queue or locally
         :param document_repository: Parameter to know if the plain text of the items is in the local or remote
         repository
-        :param queue_connection: Connection shared with tgt_queue_producer. A new one is opened if not given.
+        :param queue_connection: Connection shared with tgt_queue_producer; close() closes it
         """
 
         super().__init__(src_queue_settings, queue_connection)
@@ -134,7 +135,7 @@ class DocumentGeneratorService(QueueMultipleConsumer):
                 self.tgt_queue_producer.close()
         except Exception as err:
             logger.warning("Error closing the producer channel", error=str(err))
-        self.channel_creator.connection.close()
+        self.queue_connection.close()
 
     def process_batch(self, batch: list[Any], delivery_tags: list[int]) -> bool:
         for message, tag in zip(batch, delivery_tags, strict=True):
@@ -210,13 +211,17 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     init_args_obj = GeneratorServiceArguments(parser)
 
+    # With --tgt_local there is no producer, so the arguments opened no connection
+    queue_connection = init_args_obj.queue_connection or QueueConnection(
+        init_args_obj.src_queue_settings
+    )
     document_generator_service = DocumentGeneratorService(
         init_args_obj.db_conn,
         init_args_obj.src_queue_settings,
         init_args_obj.tgt_queue_producer,
         init_args_obj.document_repository,
         tgt_local=init_args_obj.tgt_local,
-        queue_connection=init_args_obj.queue_connection,
+        queue_connection=queue_connection,
     )
     signal.signal(signal.SIGTERM, exit_on_sigterm)
     try:
