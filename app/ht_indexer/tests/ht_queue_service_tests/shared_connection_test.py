@@ -1,15 +1,16 @@
+import json
 import time
 from collections.abc import Iterator
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from conftest import ConcreteQueueConsumer, QueueTestSettings
 from ht_queue_service.queue_connection import QueueConnection
-from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
+from ht_queue_service.queue_producer import QueueProducer
 
 HEARTBEAT_SECONDS = 2
 # RabbitMQ closes a connection after two missed heartbeats (about 4 s here)
-IDLE_SECONDS = 8
+IDLE_SECONDS = 15
 
 
 class TestSharedConnection:
@@ -18,22 +19,25 @@ class TestSharedConnection:
     def test_consumer_and_producer_open_two_channels_on_one_connection(
         self, fake_queue_connection: MagicMock
     ) -> None:
-        with patch("ht_queue_service.channel_creator.QueueConnection") as new_connection:
-            consumer = ConcreteQueueConsumer(QueueTestSettings(), fake_queue_connection)
-            producer = QueueProducer(QueueTestSettings(), fake_queue_connection)
+        consumer = ConcreteQueueConsumer(QueueTestSettings(), fake_queue_connection)
+        producer = QueueProducer(QueueTestSettings(), fake_queue_connection)
 
-        new_connection.assert_not_called()
-        assert fake_queue_connection.channels == [consumer.channel, producer.channel]
-        assert consumer.channel is not producer.channel
+        consumer_channel, producer_channel = fake_queue_connection.channels
+        assert [consumer.channel, producer.channel.pika_channel] == [
+            consumer_channel,
+            producer_channel,
+        ]
+        assert consumer_channel is not producer_channel
 
 
 @pytest.mark.integration
 class TestSharedConnectionIdle:
-    """The generator's case: the producer is idle while the consumer waits for messages.
+    """The generator's case: the producer is idle for longer than the heartbeat timeout.
 
-    pika answers heartbeats only while the connection does I/O. With one connection per
-    class the producer's connection did none and the broker closed it; on a shared one
-    the consumer's polling serves both channels.
+    The connection's own I/O thread answers heartbeats, so the broker keeps it open
+    without the caller doing any I/O.
+    With one connection per class the producer's connection did none and the broker closed it. Now the connection's
+    own thread answers the heartbeats, so a consumer or a producer can stay idle for longer than the heartbeat.
     """
 
     @pytest.fixture
@@ -62,29 +66,15 @@ class TestSharedConnectionIdle:
             finally:
                 cleanup.close()
 
-    def test_publishes_after_idle_while_the_consumer_polls(
+    def test_consumer_reads_after_idle_longer_than_the_heartbeat(
         self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
     ) -> None:
-        queue_connection, consumer, producer = shared
+        _, consumer, producer = shared
         assert consumer.channel is not None
-
-        deadline = time.monotonic() + IDLE_SECONDS
-        while time.monotonic() < deadline:
-            consumer.channel.basic_get(queue=consumer.queue_manager.queue_name, auto_ack=False)
-            time.sleep(0.5)
-
-        producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})
-
-        assert queue_connection.queue_connection is not None
-        assert queue_connection.queue_connection.is_open
-
-    def test_control_the_broker_closes_an_idle_connection_nobody_polls(
-        self, shared: tuple[QueueConnection, ConcreteQueueConsumer, QueueProducer]
-    ) -> None:
-        """Without polling the same wait kills the connection: the test above proves something."""
-        _, _, producer = shared
+        message = {"ht_id": "test.idle", "content": "after idle"}
 
         time.sleep(IDLE_SECONDS)
+        producer.publish_messages(message)
+        _, _, body = consumer.channel.basic_get(consumer.queue_manager.queue_name, auto_ack=True)
 
-        with pytest.raises(PublishConnectionError):
-            producer.publish_messages({"ht_id": "test.idle", "content": "after idle"})
+        assert body is not None and json.loads(body) == message

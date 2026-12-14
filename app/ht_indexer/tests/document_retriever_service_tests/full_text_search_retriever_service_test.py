@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pika.exceptions
 import pytest
 import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
@@ -14,7 +15,7 @@ from conftest import (
     QueueTestSettings,
     close_channel_and_connection,
     drain_ht_ids,
-    ensure_queue_ready_and_purged,
+    purge_queue,
 )
 from document_retriever_service import (
     full_text_search_retriever_service as retriever_service_module,
@@ -27,7 +28,8 @@ from document_retriever_service.full_text_search_retriever_service import (
 )
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
-from ht_queue_service.queue_producer import PublishConnectionError
+from ht_queue_service.queue_connection import QueueConnection
+from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
@@ -60,6 +62,12 @@ def _solr_output_one_record_five_items() -> dict[str, Any]:
             ]
         }
     }
+
+
+def _empty_solr_response() -> MagicMock:
+    response = MagicMock()
+    response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+    return response
 
 
 def _items_for(
@@ -267,13 +275,16 @@ class TestFullTextRetrieverService:
         self,
         get_document_retriever_service: FullTextSearchRetrieverQueueService,
         queue_settings: QueueSettings,
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         """Use case: Check if the message is sent to the queue"""
 
         # Define the consumer instance
-        consumer_instance = ConcreteQueueConsumer(queue_settings)
+        consumer_instance = ConcreteQueueConsumer(
+            queue_settings, make_queue_connection(queue_settings)
+        )
 
-        ensure_queue_ready_and_purged(consumer_instance)
+        purge_queue(consumer_instance)
 
         assert consumer_instance.channel is not None
         logger.info(f"Purging the queue {queue_settings.queue_name} before the test")
@@ -356,6 +367,103 @@ class TestFullTextRetrieverService:
 
         with pytest.raises(requests.exceptions.RequestException):
             broken_solr_service.retrieve_documents_from_solr(query)
+
+
+class TestQueueProducerConnection:
+    @pytest.mark.parametrize(
+        ("connect_error", "channel_error", "expected"),
+        [
+            pytest.param(None, None, (True, 0), id="producer-built"),
+            pytest.param(
+                None,
+                pika.exceptions.ChannelClosed(406, "channel refused"),
+                (False, 1),
+                id="setup-fails-closes-connection",
+            ),
+            pytest.param(
+                pika.exceptions.AMQPConnectionError("broker unreachable"),
+                None,
+                (False, 0),
+                id="connect-fails-nothing-to-close",
+            ),
+        ],
+    )
+    def test_get_queue_producer_connection_outcome(
+        self,
+        fake_pika_connection: MagicMock,
+        queue_settings: QueueSettings,
+        connect_error: Exception | None,
+        channel_error: Exception | None,
+        expected: tuple[bool, int],
+    ) -> None:
+        fake_pika_connection.side_effect = connect_error
+        fake_pika_connection.return_value.channel.side_effect = channel_error
+
+        producer = FullTextSearchRetrieverQueueService.get_queue_producer(queue_settings)
+
+        assert (
+            isinstance(producer, QueueProducer),
+            fake_pika_connection.return_value.close.call_count,
+        ) == expected
+
+    def test_get_queue_producer_setup_fails_logs_producer_not_created(
+        self, fake_pika_connection: MagicMock, queue_settings: QueueSettings
+    ) -> None:
+        fake_pika_connection.side_effect = pika.exceptions.AMQPConnectionError("unreachable")
+
+        with capture_logs() as entries:
+            FullTextSearchRetrieverQueueService.get_queue_producer(queue_settings)
+
+        assert [e["event"] for e in entries if e["log_level"] == "error"][-1].startswith(
+            "Queue producer could not be created: "
+        )
+
+    @pytest.mark.parametrize(
+        ("solr_outcome", "publish_outcome", "raises"),
+        [
+            pytest.param(
+                _empty_solr_response(),
+                PublishCounts(),
+                contextlib.nullcontext(),
+                id="success",
+            ),
+            pytest.param(
+                requests.exceptions.ReadTimeout("slow"),
+                PublishCounts(),
+                pytest.raises(retriever_service_module.SolrRetrievalError),
+                id="solr-error",
+            ),
+            pytest.param(
+                _empty_solr_response(),
+                retriever_service_module.QueueConnectionLostError("lost", PublishCounts(), 1),
+                pytest.raises(retriever_service_module.QueueConnectionLostError),
+                id="queue-connection-lost",
+            ),
+        ],
+    )
+    def test_retriever_service_run_closes_queue_connection(
+        self,
+        fake_pika_connection: MagicMock,
+        queue_settings: QueueSettings,
+        solr_outcome: MagicMock | Exception,
+        publish_outcome: PublishCounts | Exception,
+        raises: contextlib.AbstractContextManager[Any],
+    ) -> None:
+        service = FullTextSearchRetrieverQueueService(queue_settings, mock_solr_conn(), {})
+
+        with (
+            patch.object(retriever_service_module, "SOLR_BATCH_SIZE"),
+            patch.object(service, "retrieve_documents_from_solr", side_effect=[solr_outcome]),
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "publishing_documents",
+                side_effect=[publish_outcome],
+            ),
+            raises,
+        ):
+            service.full_text_search_retriever_service(["mdp.1"], "item")
+
+        assert fake_pika_connection.return_value.close.call_count == 1
 
 
 MAIN_HT_ID = "mdp.39015078560292"
@@ -665,8 +773,10 @@ class TestRetrieverPublishCounts:
     ) -> None:
         """Chunk 1 is published, chunk 2 loses the connection: chunk 3 must not query Solr, and
         its ids are counted as unprocessed along with the rest of chunk 2."""
+
         solr_conn = mock_solr_conn()
         service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {})
+
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 2),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
@@ -707,7 +817,9 @@ class TestRetrieverPublishCounts:
         self,
     ) -> None:
         # mdp.2's metadata failed and mdp.3 is not in Catalog: neither is published, both counted.
+
         service = FullTextSearchRetrieverQueueService(MagicMock(), mock_solr_conn(), {})
+
         with (
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
             patch.object(
@@ -751,6 +863,7 @@ class TestRetrieverSolrTimeout:
     def test_sequential_run_timeout_stops_the_run_after_publishing_earlier_chunks(self) -> None:
         # Chunk 1 is published, chunk 2 times out: the error escapes, so chunk 3 is never tried.
         # The error carries chunk 1's counts and the 2 ids (chunks 2 and 3) left unprocessed.
+
         solr_conn = MagicMock()
         response = MagicMock()
         response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
@@ -758,7 +871,6 @@ class TestRetrieverSolrTimeout:
             side_effect=[response, requests.exceptions.ReadTimeout("slow"), response]
         )
         service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {"q": "*:*"})
-
         with (
             patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
             patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
