@@ -19,6 +19,7 @@ from conftest import (
 from document_retriever_service import (
     full_text_search_retriever_service as retriever_service_module,
 )
+from document_retriever_service.failure_classifier import FailureKind
 from document_retriever_service.full_text_search_retriever_service import (
     UNPUBLISHED_EVENT,
     ChunkMetadata,
@@ -546,7 +547,7 @@ class TestPublishingDocuments:
     @staticmethod
     def _publish_one_metadata_failure() -> PublishCounts:
         return FullTextSearchRetrieverQueueService.publishing_documents(
-            MagicMock(), [], {"mdp.bad": "bad item"}
+            MagicMock(), [], {"mdp.bad": ValueError("bad item")}
         )
 
     @staticmethod
@@ -569,7 +570,7 @@ class TestPublishingDocuments:
     def test_publishing_documents_metadata_failure_counted_as_failed(self) -> None:
         counts = TestPublishingDocuments._publish_one_metadata_failure()
 
-        assert counts == PublishCounts(failed=1)
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
 
     def test_publishing_documents_publish_failure_logs_error_with_ht_id(self) -> None:
         with capture_logs() as entries:
@@ -582,7 +583,9 @@ class TestPublishingDocuments:
     def test_publishing_documents_publish_failure_returns_counts(self) -> None:
         counts = TestPublishingDocuments._publish_one_failed_and_one_succeeded()
 
-        assert counts == PublishCounts(published=1, failed=1)
+        assert counts == PublishCounts(
+            published=1, failed=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
 
     def test_publishing_documents_connection_lost_raises_with_counts_so_far(self) -> None:
         """No reconnect: after a PublishConnectionError the remaining items would fail the same
@@ -603,10 +606,13 @@ class TestPublishingDocuments:
             pytest.raises(retriever_service_module.QueueConnectionLostError) as error,
         ):
             FullTextSearchRetrieverQueueService.publishing_documents(
-                MagicMock(), records, {"mdp.bad": "bad item"}
+                MagicMock(), records, {"mdp.bad": ValueError("bad item")}
             )
 
-        assert error.value.counts == PublishCounts(published=1, failed=1)  # the metadata failure
+        # the metadata failure
+        assert error.value.counts == PublishCounts(
+            published=1, failed=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
         assert error.value.unprocessed == 2  # the failing item and the one after it
         assert publish.call_count == 2  # the third item was never attempted
         assert_log_entry(
@@ -620,7 +626,9 @@ class TestPublishingDocuments:
 
     def test_log_unpublished_ids_uses_record_id_in_record_mode(self) -> None:
         with capture_logs() as entries:
-            retriever_service_module.log_unpublished_ids(["008394936", "008394937"], "record")
+            retriever_service_module.log_unpublished_ids(
+                ["008394936", "008394937"], "record", PublishConnectionError("lost")
+            )
 
         assert [e["record_id"] for e in entries] == ["008394936", "008394937"]
         assert all("ht_id" not in e for e in entries)
@@ -713,12 +721,14 @@ class TestRetrieverPublishCounts:
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
-                return_value=ChunkMetadata(failed={"mdp.2": "bad item"}),
+                return_value=ChunkMetadata(failed={"mdp.2": ValueError("bad item")}),
             ),
         ):
             counts = service.full_text_search_retriever_service(["mdp.2", "mdp.3"], "item")
 
-        assert counts == PublishCounts(failed=1, not_found=1)
+        assert counts == PublishCounts(
+            failed=1, not_found=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
 
     def test_run_retriever_service_threads_failed_batch_counts_its_ids_as_failed(self) -> None:
         service = MagicMock()
@@ -733,7 +743,10 @@ class TestRetrieverPublishCounts:
             ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
         )
 
-        assert counts == retriever_service_module.PublishCounts(published=2, failed=2)
+        # An unknown error counts as permanent
+        assert counts == retriever_service_module.PublishCounts(
+            published=2, failed=2, failed_by_kind={FailureKind.PERMANENT: 2}
+        )
 
 
 class TestRetrieverSolrTimeout:
@@ -790,15 +803,19 @@ class TestRetrieverSolrTimeout:
     ) -> None:
         # Each thread batch (2 ids) published 1 id before the timeout and left 1 unprocessed:
         # the published ids are not counted as failed.
-        service = MagicMock()
-        service.full_text_search_retriever_service.side_effect = (
-            retriever_service_module.SolrRetrievalError(
-                "slow", retriever_service_module.PublishCounts(published=1), 1
-            )
+        error = retriever_service_module.SolrRetrievalError(
+            "slow", retriever_service_module.PublishCounts(published=1), 1
         )
+        # As in full_text_search_retriever_service, which raises it from the requests error
+        error.__cause__ = requests.exceptions.ReadTimeout("slow")
+        service = MagicMock()
+        service.full_text_search_retriever_service.side_effect = error
 
         counts = retriever_service_module.run_retriever_service_threads(
             ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
         )
 
-        assert counts == retriever_service_module.PublishCounts(published=2, failed=2)
+        # A Solr timeout is transient: a rerun would help
+        assert counts == retriever_service_module.PublishCounts(
+            published=2, failed=2, failed_by_kind={FailureKind.TRANSIENT: 2}
+        )

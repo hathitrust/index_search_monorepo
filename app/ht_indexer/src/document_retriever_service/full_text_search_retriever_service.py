@@ -3,7 +3,8 @@ import copy
 import json
 import sys
 import time
-from collections.abc import Collection, Iterable
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
@@ -14,13 +15,14 @@ from ht_queue_service.queue_producer import PublishConnectionError, QueueProduce
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
-from ht_utils.ht_utils import (
-    get_error_message_by_document,
-    get_general_error_message,
-    split_into_batches,
-)
+from ht_utils.ht_utils import get_general_error_message, split_into_batches
 from ht_utils.query_maker import make_solr_term_query
 
+from document_retriever_service.failure_classifier import (
+    FailureKind,
+    classify_failure,
+    failure_log_fields,
+)
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
 
@@ -38,13 +40,26 @@ class PublishCounts:
     published: int = 0
     failed: int = 0
     not_found: int = 0
+    # failed split by FailureKind, so the summary can say whether a rerun would help. Build
+    # failures with PublishCounts.failures() so the values always add up to failed.
+    failed_by_kind: Mapping[FailureKind, int] = field(default_factory=dict)
 
     def __add__(self, other: PublishCounts) -> PublishCounts:
+        failed_by_kind = Counter(self.failed_by_kind)
+        failed_by_kind.update(other.failed_by_kind)
         return PublishCounts(
             self.published + other.published,
             self.failed + other.failed,
             self.not_found + other.not_found,
+            dict(failed_by_kind),
         )
+
+    @classmethod
+    def failures(cls, exc: Exception, count: int = 1) -> PublishCounts:
+        """count items that failed because of exc, under exc's FailureKind."""
+        if count <= 0:
+            return cls()
+        return cls(failed=count, failed_by_kind={classify_failure(exc): count})
 
 
 class RunStoppedEarlyError(Exception):
@@ -62,6 +77,11 @@ class RunStoppedEarlyError(Exception):
         self.counts = counts
         self.unprocessed = unprocessed
 
+    @property
+    def cause(self) -> Exception:
+        """The original error, which decides the FailureKind of the unprocessed ids."""
+        return self.__cause__ if isinstance(self.__cause__, Exception) else self
+
 
 class SolrRetrievalError(RunStoppedEarlyError):
     """A Solr request failed part-way through a run."""
@@ -76,15 +96,17 @@ class QueueConnectionLostError(RunStoppedEarlyError):
 UNPUBLISHED_EVENT = "Not published: queue connection lost"
 
 
-def log_unpublished_ids(ids: Iterable[str], by_field: str) -> None:
+def log_unpublished_ids(ids: Iterable[str], by_field: str, exc: Exception) -> None:
     """Log one error per id that was not published because the queue connection was lost.
 
     Logs are the only record of failed items, so each id gets its own line with the id field
-    every service uses: ht_id for an item, record_id for a Catalog record (ETT-2018).
+    every service uses: ht_id for an item, record_id for a Catalog record (ETT-2018), and the
+    failure fields of exc, the error that lost the connection.
     """
     id_field = "record_id" if by_field == "record" else "ht_id"
+    fields = failure_log_fields(exc)
     for item_id in ids:
-        logger.error(UNPUBLISHED_EVENT, **{id_field: item_id})
+        logger.error(UNPUBLISHED_EVENT, **{id_field: item_id}, **fields)
 
 
 @dataclass
@@ -92,7 +114,7 @@ class ChunkMetadata:
     """Items built from one Solr response, and the ht_ids whose catalog metadata failed."""
 
     items: list[CatalogItemMetadata] = field(default_factory=list)
-    failed: dict[str, str] = field(default_factory=dict)  # ht_id -> error message
+    failed: dict[str, Exception] = field(default_factory=dict)  # ht_id -> error
 
 
 # TODO consider renaming? DocumentRetrieverQueueService? CatalogRetrieverQueueService?
@@ -151,10 +173,14 @@ class FullTextSearchRetrieverQueueService:
     def publishing_documents(
         queue_producer_conn: QueueProducer | None,
         result: list[CatalogItemMetadata],
-        metadata_failures: dict[str, str] | None = None,
+        metadata_failures: dict[str, Exception] | None = None,
     ) -> PublishCounts:
-        published = 0
-        failed = 0
+        counts = PublishCounts()
+        # Metadata failures are never published; count them as failed. They are already
+        # logged by _fail_metadata (called from generate_chunk_metadata), so don't log again.
+        metadata_counts = PublishCounts()
+        for error in (metadata_failures or {}).values():
+            metadata_counts += PublishCounts.failures(error)
 
         for index, record in enumerate(result):
             item_metadata, item_id = FullTextSearchRetrieverQueueService.generate_metadata(record)
@@ -162,9 +188,10 @@ class FullTextSearchRetrieverQueueService:
 
             try:
                 if queue_producer_conn is None:
-                    raise RuntimeError("Unable to establish a queue connection")
+                    # Same as losing the connection: every item would fail, so stop the run
+                    raise PublishConnectionError("Unable to establish a queue connection")
                 RetrieverServicesUtils.publish_document(queue_producer_conn, item_metadata)
-                published += 1
+                counts += PublishCounts(published=1)
 
             except PublishConnectionError as e:
                 # The producer does not reconnect, so every remaining item would fail the same
@@ -173,31 +200,22 @@ class FullTextSearchRetrieverQueueService:
                 logger.error(
                     "Connection lost, stopping the run",
                     ht_id=item_id,
-                    error=str(e),
                     not_published=remaining,
+                    **failure_log_fields(e),
                 )
                 # The failing item is logged above; log the items after it too
-                log_unpublished_ids([later.ht_id for later in result[index + 1 :]], "item")
+                log_unpublished_ids([later.ht_id for later in result[index + 1 :]], "item", e)
                 raise QueueConnectionLostError(
                     f"Queue connection lost publishing ht_id={item_id}",
-                    PublishCounts(
-                        published=published, failed=failed + len(metadata_failures or {})
-                    ),
+                    counts + metadata_counts,
                     remaining,
                 ) from e
 
             except Exception as e:
-                error_info = get_error_message_by_document(
-                    "FullTextSearchRetrieverQueueService", e, item_metadata
-                )
-                logger.error("Error in publishing document", ht_id=item_id, error=error_info)
-                failed += 1
+                logger.error("Error in publishing document", ht_id=item_id, **failure_log_fields(e))
+                counts += PublishCounts.failures(e)
 
-        # Metadata failures are never published; count them as failed. They are already
-        # logged by _fail_metadata (called from generate_chunk_metadata), so don't log again.
-        failed += len(metadata_failures or {})
-
-        return PublishCounts(published=published, failed=failed)
+        return counts + metadata_counts
 
     def retrieve_documents_from_solr(self, solr_query: str) -> requests.Response:
         """Function to retrieve documents from Solr
@@ -212,7 +230,7 @@ class FullTextSearchRetrieverQueueService:
         try:
             return self.solr_connection.query_stream(chunk_solr_params)
         except requests.exceptions.RequestException as e:
-            logger.error(f"Error in query: {e}")
+            logger.error("Error in Catalog Solr query", **failure_log_fields(e))
             raise e
 
     @staticmethod
@@ -258,11 +276,11 @@ class FullTextSearchRetrieverQueueService:
     def _fail_metadata(chunk_metadata: ChunkMetadata, item_ids: list[str], e: Exception) -> None:
         """Record and log the ht_ids whose catalog metadata could not be built."""
         for item_id in item_ids:
-            chunk_metadata.failed[item_id] = str(e)
+            chunk_metadata.failed[item_id] = e
             logger.error(
                 "Error in building catalog metadata for document",
                 ht_id=item_id,
-                error=get_general_error_message("FullTextSearchRetrieverQueueService", e),
+                **failure_log_fields(e),
             )
 
     @staticmethod
@@ -359,7 +377,7 @@ class FullTextSearchRetrieverQueueService:
             except QueueConnectionLostError as e:
                 # Stop: no more Solr requests for chunks that cannot be published
                 after_chunk = len(initial_documents) - processed - len(chunk)
-                log_unpublished_ids(initial_documents[processed + len(chunk) :], by_field)
+                log_unpublished_ids(initial_documents[processed + len(chunk) :], by_field, e.cause)
                 raise QueueConnectionLostError(
                     str(e), counts + e.counts, e.unprocessed + after_chunk
                 ) from e.__cause__
@@ -423,11 +441,18 @@ def run_retriever_service_threads(
                 logger.debug(f"Successfully processed batch of {len(batch)} documents")
             except RunStoppedEarlyError as e:
                 # Chunks published before the failure are counted as published, not failed
-                logger.error(f"Thread failed processing batch of {len(batch)} documents: {e}")
-                counts += e.counts + PublishCounts(failed=e.unprocessed)
+                logger.error(
+                    f"Thread failed processing batch of {len(batch)} documents",
+                    unprocessed=e.unprocessed,
+                    **failure_log_fields(e.cause),
+                )
+                counts += e.counts + PublishCounts.failures(e.cause, e.unprocessed)
             except Exception as e:
-                logger.error(f"Thread failed processing batch of {len(batch)} documents: {e}")
-                counts += PublishCounts(failed=len(batch))
+                logger.error(
+                    f"Thread failed processing batch of {len(batch)} documents",
+                    **failure_log_fields(e),
+                )
+                counts += PublishCounts.failures(e, len(batch))
 
     logger.info(
         f"Threading=retrieving: Total time to retrieve documents {time.time() - start_time:.10f}"
@@ -470,8 +495,10 @@ def main() -> None:
             )
         except RunStoppedEarlyError as e:
             # Keep what was published before the failure, so the summary and exit code are right
-            logger.error(f"The run stopped early: {e}")
-            counts = e.counts + PublishCounts(failed=e.unprocessed)
+            logger.error(
+                "The run stopped early", unprocessed=e.unprocessed, **failure_log_fields(e.cause)
+            )
+            counts = e.counts + PublishCounts.failures(e.cause, e.unprocessed)
 
     logger.info(
         "Process=retrieving: run summary",

@@ -15,7 +15,7 @@ from ht_queue_service.queue_producer import (
     PublishUnroutableError,
 )
 
-__all__ = ["FailureKind", "classify_failure", "failure_type"]
+__all__ = ["FailureKind", "classify_failure", "failure_log_fields", "failure_type"]
 
 # Producer errors the indexer's classifier does not know about: (kind, failure_type label).
 # Do not rename the labels without checking the Loki alert rules.
@@ -61,3 +61,12 @@ def failure_type(exc: Exception) -> str:
     if producer_failure is not None:
         return producer_failure[1]
     return indexer_classifier.failure_type(exc)
+
+
+def failure_log_fields(exc: Exception) -> dict[str, str]:
+    """The fields every retriever failure log line carries: failure_kind, failure_type, error."""
+    return {
+        "failure_kind": classify_failure(exc).value,
+        "failure_type": failure_type(exc),
+        "error": str(exc),
+    }

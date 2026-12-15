@@ -13,6 +13,7 @@ from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 
+from document_retriever_service.failure_classifier import failure_log_fields
 from document_retriever_service.full_text_search_retriever_service import (
     FullTextSearchRetrieverQueueService,
     PublishCounts,
@@ -186,10 +187,16 @@ def retrieve_documents_by_file(
                 except RunStoppedEarlyError as e:
                     # Keep what was published before the failure. The batches not started are
                     # not run (the queue or Solr is down), so count their ids as failed.
-                    logger.error(f"The run stopped early: {e}")
+                    logger.error(
+                        "The run stopped early",
+                        unprocessed=e.unprocessed + len(ids2process),
+                        **failure_log_fields(e.cause),
+                    )
                     if isinstance(e, QueueConnectionLostError):
-                        log_unpublished_ids(ids2process, query_field)
-                    counts += e.counts + PublishCounts(failed=e.unprocessed + len(ids2process))
+                        log_unpublished_ids(ids2process, query_field, e.cause)
+                    counts += e.counts + PublishCounts.failures(
+                        e.cause, e.unprocessed + len(ids2process)
+                    )
                     break
 
             logger.info(
