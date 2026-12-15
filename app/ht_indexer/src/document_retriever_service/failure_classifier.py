@@ -15,11 +15,33 @@ from ht_queue_service.queue_producer import (
     PublishUnroutableError,
 )
 
-__all__ = ["FailureKind", "classify_failure", "failure_log_fields", "failure_type"]
+__all__ = [
+    "FailureKind",
+    "MessageSerializationError",
+    "QueueSetupError",
+    "classify_failure",
+    "failure_log_fields",
+    "failure_type",
+]
+
+
+class QueueSetupError(Exception):
+    """The queue producer could not be built for a reason other than a lost connection
+    (e.g. a missing or invalid queue setting)."""
+
+
+class MessageSerializationError(Exception):
+    """A message could not be serialized to JSON. The producer raises a plain TypeError or
+    ValueError, which would be indistinguishable from other errors, so the retriever wraps it."""
+
 
 # Producer errors the indexer's classifier does not know about: (kind, failure_type label).
 # Do not rename the labels without checking the Loki alert rules.
 _PRODUCER_FAILURES: dict[type[Exception], tuple[FailureKind, str]] = {
+    # Queue settings missing or invalid: someone must fix the configuration.
+    QueueSetupError: (FailureKind.CONFIG_ERROR, "queue_setup"),
+    # The metadata cannot be turned into JSON: it will never be published.
+    MessageSerializationError: (FailureKind.PERMANENT, "serialization"),
     # RabbitMQ connection or channel lost: a rerun will help.
     PublishConnectionError: (FailureKind.TRANSIENT, "publish_connection"),
     # The broker nacked the message (e.g. a disk alarm): a rerun will help.
@@ -55,7 +77,9 @@ def failure_type(exc: Exception) -> str:
     """A short, stable label for the failure, used in log lines.
 
     The indexer's labels (http_<status>, timeout, connection, amqp, serialization, unknown)
-    plus publish_connection, publish_refused, publish_unroutable and message_too_large.
+    plus publish_connection, publish_refused, publish_unroutable, message_too_large and
+    queue_setup. serialization also covers the producer's JSON errors (see
+    MessageSerializationError).
     """
     producer_failure = _producer_failure(exc)
     if producer_failure is not None:

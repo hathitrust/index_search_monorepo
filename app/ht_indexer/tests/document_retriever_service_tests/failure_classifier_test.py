@@ -4,6 +4,8 @@ import pytest
 import requests
 from document_retriever_service.failure_classifier import (
     FailureKind,
+    MessageSerializationError,
+    QueueSetupError,
     classify_failure,
     failure_type,
 )
@@ -40,6 +42,10 @@ def _http_error(status_code: int) -> requests.exceptions.HTTPError:
         (PublishUnroutableError("no queue"), FailureKind.CONFIG_ERROR, "publish_unroutable"),
         # The record is too large to publish: it is bad
         (MessageTooLargeError("too big"), FailureKind.PERMANENT, "message_too_large"),
+        # Queue settings missing or invalid: configuration
+        (QueueSetupError("bad settings"), FailureKind.CONFIG_ERROR, "queue_setup"),
+        # The record's metadata cannot be turned into JSON: it will never be published
+        (MessageSerializationError("not serializable"), FailureKind.PERMANENT, "serialization"),
         # Building the record's metadata failed: it is bad
         (KeyError("title"), FailureKind.PERMANENT, "unknown"),
     ],

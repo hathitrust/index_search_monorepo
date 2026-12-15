@@ -759,6 +759,91 @@ class TestPublishingDocuments:
         assert error.value.unprocessed == 2
         assert classify_failure(error.value.cause) is FailureKind.TRANSIENT
 
+    def test_queue_connection_lost_without_a_cause_is_transient(self) -> None:
+        error = retriever_service_module.QueueConnectionLostError("lost", PublishCounts(), 3)
+
+        assert error.failed_counts() == PublishCounts(
+            failed=3, failed_by_kind={FailureKind.TRANSIENT: 3}
+        )
+
+    def test_publishing_documents_unserializable_message_is_permanent_serialization(self) -> None:
+        # The producer raises a plain TypeError for a message json cannot serialize
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_metadata",
+                return_value=({"ht_id": "mdp.1"}, "mdp.1"),
+            ),
+            patch.object(
+                RetrieverServicesUtils,
+                "publish_document",
+                side_effect=TypeError("Object of type set is not JSON serializable"),
+            ),
+            capture_logs() as entries,
+        ):
+            counts = FullTextSearchRetrieverQueueService.publishing_documents(
+                MagicMock(), [MagicMock()]
+            )
+
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
+        assert_log_entry(
+            entries,
+            event="Error in publishing document",
+            ht_id="mdp.1",
+            failure_kind="permanent",
+            failure_type="serialization",
+        )
+
+    @pytest.mark.parametrize(
+        ("setup_error", "expected_kind", "expected_type"),
+        [
+            pytest.param(
+                PublishConnectionError("broker down"),
+                FailureKind.TRANSIENT,
+                "publish_connection",
+                id="rabbitmq-unreachable",
+            ),
+            pytest.param(
+                KeyError("RABBITMQ_HOST"),
+                FailureKind.CONFIG_ERROR,
+                "queue_setup",
+                id="invalid-settings",
+            ),
+        ],
+    )
+    def test_queue_setup_failure_stops_before_querying_solr_and_counts_by_kind(
+        self,
+        setup_error: Exception,
+        expected_kind: FailureKind,
+        expected_type: str,
+    ) -> None:
+        solr_conn = mock_solr_conn()
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {})
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService, "get_queue_producer", side_effect=setup_error
+            ),
+            capture_logs() as entries,
+            pytest.raises(retriever_service_module.QueueConnectionLostError) as error,
+        ):
+            service.full_text_search_retriever_service(["mdp.1", "mdp.2"], "item")
+
+        solr_conn.query_stream.assert_not_called()
+        assert error.value.failed_counts() == PublishCounts(
+            failed=2, failed_by_kind={expected_kind: 2}
+        )
+        assert_log_entry(
+            entries,
+            event="Unable to set up the queue, stopping the run",
+            log_level="error",
+            failure_kind=expected_kind.value,
+            failure_type=expected_type,
+        )
+        assert [e["ht_id"] for e in entries if e["event"] == UNPUBLISHED_EVENT] == [
+            "mdp.1",
+            "mdp.2",
+        ]
+
     def test_log_unpublished_ids_uses_record_id_in_record_mode(self) -> None:
         with capture_logs() as entries:
             retriever_service_module.log_unpublished_ids(
@@ -895,6 +980,42 @@ class TestRetrieverSolrTimeout:
 
         with pytest.raises(requests.exceptions.Timeout):
             service.retrieve_documents_from_solr("ht_id:mdp.1")
+
+    def test_solr_bad_request_counts_only_the_failing_chunk_as_permanent(self) -> None:
+        # Chunk 1 is published; chunk 2 gets a 400 from Solr (a bad id); chunk 3 is never sent.
+        # Only chunk 2 is "bad": the id never tried is transient, so a rerun would help it.
+        bad_request = requests.exceptions.HTTPError(response=MagicMock(status_code=400))
+        response = MagicMock()
+        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+        solr_conn = MagicMock()
+        solr_conn.query_stream = MagicMock(side_effect=[response, bad_request, response])
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {"q": "*:*"})
+
+        with (
+            patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
+            patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_chunk_metadata",
+                return_value=ChunkMetadata(),
+            ),
+            patch.object(
+                FullTextSearchRetrieverQueueService, "log_ht_ids_not_in_catalog", return_value=set()
+            ),
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "publishing_documents",
+                return_value=PublishCounts(published=1),
+            ),
+            pytest.raises(retriever_service_module.SolrRetrievalError) as error,
+        ):
+            service.full_text_search_retriever_service(["mdp.1", "mdp.2", "mdp.3"], "item")
+
+        assert error.value.unprocessed == 2
+        assert error.value.failed_counts() == PublishCounts(
+            failed=2,
+            failed_by_kind={FailureKind.PERMANENT: 1, FailureKind.TRANSIENT: 1},
+        )
 
     def test_sequential_run_timeout_stops_the_run_after_publishing_earlier_chunks(self) -> None:
         # Chunk 1 is published, chunk 2 times out: the error escapes, so chunk 3 is never tried.

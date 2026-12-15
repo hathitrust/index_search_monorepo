@@ -199,9 +199,8 @@ def retrieve_documents_by_file(
                     )
                     if isinstance(e, QueueConnectionLostError):
                         log_unpublished_ids(ids2process, query_field, e.cause)
-                    counts += e.counts + PublishCounts.failures(
-                        e.cause, e.unprocessed + len(ids2process)
-                    )
+                    # The batches not started were never sent, so they are not attempted
+                    counts += e.counts + e.failed_counts(len(ids2process))
                     break
 
             logger.info(

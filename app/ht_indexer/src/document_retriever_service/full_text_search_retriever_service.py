@@ -15,11 +15,13 @@ from ht_queue_service.queue_producer import PublishConnectionError, QueueProduce
 from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
-from ht_utils.ht_utils import get_general_error_message, split_into_batches
+from ht_utils.ht_utils import split_into_batches
 from ht_utils.query_maker import make_solr_term_query
 
 from document_retriever_service.failure_classifier import (
     FailureKind,
+    MessageSerializationError,
+    QueueSetupError,
     classify_failure,
     failure_log_fields,
 )
@@ -57,9 +59,14 @@ class PublishCounts:
     @classmethod
     def failures(cls, exc: Exception, count: int = 1) -> PublishCounts:
         """count items that failed because of exc, under exc's FailureKind."""
+        return cls.of_kind(classify_failure(exc), count)
+
+    @classmethod
+    def of_kind(cls, kind: FailureKind, count: int = 1) -> PublishCounts:
+        """count failed items under the given FailureKind."""
         if count <= 0:
             return cls()
-        return cls(failed=count, failed_by_kind={classify_failure(exc): count})
+        return cls(failed=count, failed_by_kind={kind: count})
 
 
 def failed_by_kind_fields(
@@ -80,17 +87,35 @@ class RunStoppedEarlyError(Exception):
 
     :param counts: what was published, failed and not found in Catalog before the failure
     :param unprocessed: ids not processed, including the chunk whose request failed
+    :param not_attempted: how many of the unprocessed ids were never tried (the rest are the
+        chunk that failed)
     """
 
-    def __init__(self, message: str, counts: PublishCounts, unprocessed: int) -> None:
+    def __init__(
+        self, message: str, counts: PublishCounts, unprocessed: int, not_attempted: int = 0
+    ) -> None:
         super().__init__(message)
         self.counts = counts
         self.unprocessed = unprocessed
+        self.not_attempted = not_attempted
 
     @property
     def cause(self) -> Exception:
         """The original error, which decides the FailureKind of the unprocessed ids."""
         return self.__cause__ if isinstance(self.__cause__, Exception) else self
+
+    def failed_counts(self, more_not_attempted: int = 0) -> PublishCounts:
+        """Count the unprocessed ids as failed, by kind.
+
+        The ids that were tried take the cause's kind. The ids never tried (plus
+        more_not_attempted, ids the caller never sent) say nothing about the records: if the
+        cause was a bad record they are TRANSIENT, so the summary still shows a rerun would help.
+        """
+        kind = classify_failure(self.cause)
+        untried_kind = FailureKind.TRANSIENT if kind is FailureKind.PERMANENT else kind
+        return PublishCounts.failures(
+            self.cause, self.unprocessed - self.not_attempted
+        ) + PublishCounts.of_kind(untried_kind, self.not_attempted + more_not_attempted)
 
 
 class SolrRetrievalError(RunStoppedEarlyError):
@@ -100,6 +125,13 @@ class SolrRetrievalError(RunStoppedEarlyError):
 class QueueConnectionLostError(RunStoppedEarlyError):
     """The queue connection was lost while publishing. The producer does not reconnect, so the
     run stops: the remaining ids would fail the same way."""
+
+    @property
+    def cause(self) -> Exception:
+        """Without a recorded cause, the connection loss itself is the cause (transient)."""
+        if isinstance(self.__cause__, Exception):
+            return self.__cause__
+        return PublishConnectionError(str(self))
 
 
 # Log event for each id not published because the queue connection was lost
@@ -153,19 +185,13 @@ class FullTextSearchRetrieverQueueService:
         self.queue_settings = queue_settings
 
     @staticmethod
-    def get_queue_producer(queue_settings: QueueSettings) -> QueueProducer | None:
-        """Establish a connection to the queue to publish the documents"""
+    def get_queue_producer(queue_settings: QueueSettings) -> QueueProducer:
+        """Establish a connection to the queue to publish the documents
 
-        try:
-            queue_producer = QueueProducer(queue_settings)
-            return queue_producer
-
-        except Exception as e:
-            logger.error(
-                f"Environment variables required: "
-                f"{get_general_error_message('DocumentGeneratorService', e)}"
-            )
-            return None
+        :raises PublishConnectionError: when RabbitMQ cannot be reached
+        :raises Exception: any other error building the producer (e.g. invalid settings)
+        """
+        return QueueProducer(queue_settings)
 
     @staticmethod
     def generate_metadata(record: CatalogItemMetadata) -> tuple[dict[str, Any], str]:
@@ -222,8 +248,15 @@ class FullTextSearchRetrieverQueueService:
                 ) from e
 
             except Exception as e:
-                logger.error("Error in publishing document", ht_id=item_id, **failure_log_fields(e))
-                counts += PublishCounts.failures(e)
+                error = e
+                if isinstance(e, TypeError | ValueError):
+                    # The producer documents these as "cannot be serialized to JSON"
+                    error = MessageSerializationError(str(e))
+                    error.__cause__ = e
+                logger.error(
+                    "Error in publishing document", ht_id=item_id, **failure_log_fields(error)
+                )
+                counts += PublishCounts.failures(error)
 
         return counts + metadata_counts
 
@@ -337,7 +370,24 @@ class FullTextSearchRetrieverQueueService:
             raise RuntimeError("queue_settings is required")
 
         # Create a connection to the queue to produce messages
-        queue_producer = FullTextSearchRetrieverQueueService.get_queue_producer(self.queue_settings)
+        try:
+            queue_producer = FullTextSearchRetrieverQueueService.get_queue_producer(
+                self.queue_settings
+            )
+        except Exception as e:
+            # No producer: every item would fail the same way, so stop before querying Solr.
+            # A lost connection is transient; anything else (e.g. invalid settings) is config.
+            cause: Exception = e
+            if not isinstance(e, PublishConnectionError):
+                cause = QueueSetupError(str(e))
+                cause.__cause__ = e
+            logger.error(
+                "Unable to set up the queue, stopping the run", **failure_log_fields(cause)
+            )
+            log_unpublished_ids(initial_documents, by_field, cause)
+            raise QueueConnectionLostError(
+                f"Unable to set up the queue: {e}", PublishCounts(), len(initial_documents)
+            ) from cause
 
         counts = PublishCounts()
         processed = 0
@@ -360,6 +410,8 @@ class FullTextSearchRetrieverQueueService:
                     f"Solr request failed after {processed} of {len(initial_documents)} ids: {e}",
                     counts,
                     len(initial_documents) - processed,
+                    # Only this chunk was sent to Solr; the ids after it were never tried
+                    not_attempted=len(initial_documents) - processed - len(chunk),
                 ) from e
             output = json.loads(response.content.decode("utf-8"))
 
@@ -456,7 +508,7 @@ def run_retriever_service_threads(
                     unprocessed=e.unprocessed,
                     **failure_log_fields(e.cause),
                 )
-                counts += e.counts + PublishCounts.failures(e.cause, e.unprocessed)
+                counts += e.counts + e.failed_counts()
             except Exception as e:
                 logger.error(
                     f"Thread failed processing batch of {len(batch)} documents",
@@ -508,7 +560,7 @@ def main() -> None:
             logger.error(
                 "The run stopped early", unprocessed=e.unprocessed, **failure_log_fields(e.cause)
             )
-            counts = e.counts + PublishCounts.failures(e.cause, e.unprocessed)
+            counts = e.counts + e.failed_counts()
 
     logger.info(
         "Process=retrieving: run summary",
