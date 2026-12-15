@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,12 +14,13 @@ from ht_queue_service.queue_settings import QueueSettings
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 
-from document_retriever_service.failure_classifier import failure_log_fields
+from document_retriever_service.failure_classifier import FailureKind, failure_log_fields
 from document_retriever_service.full_text_search_retriever_service import (
     FullTextSearchRetrieverQueueService,
     PublishCounts,
     QueueConnectionLostError,
     RunStoppedEarlyError,
+    failed_by_kind_fields,
     log_unpublished_ids,
     run_retriever_service_threads,
 )
@@ -48,7 +50,8 @@ class IdsFile:
 @dataclass
 class ByFileSummary:
     """Counts logged at the end of a run. seeded = published to the queue, errors = catalog
-    metadata or publish failures, not_found = ht_ids Catalog did not return (item mode only)."""
+    metadata or publish failures, not_found = ht_ids Catalog did not return (item mode only),
+    errors_by_kind = errors split by FailureKind, so the summary says whether a rerun would help."""
 
     requested: int
     duplicates: int
@@ -57,6 +60,7 @@ class ByFileSummary:
     seeded: int
     errors: int
     not_found: int
+    errors_by_kind: Mapping[FailureKind, int] = field(default_factory=dict)
 
 
 def read_ids_from_file(input_documents_file: str | Path, query_field: str) -> IdsFile:
@@ -97,6 +101,7 @@ def log_summary(summary: ByFileSummary) -> None:
         seeded=summary.seeded,
         errors=summary.errors,
         not_found=summary.not_found,
+        **failed_by_kind_fields(summary.errors_by_kind, prefix="errors"),
     )
 
 
@@ -212,6 +217,7 @@ def retrieve_documents_by_file(
             seeded=counts.published,
             errors=counts.failed,
             not_found=counts.not_found,
+            errors_by_kind=counts.failed_by_kind,
         )
         log_summary(summary)
 

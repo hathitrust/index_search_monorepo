@@ -62,6 +62,16 @@ class PublishCounts:
         return cls(failed=count, failed_by_kind={classify_failure(exc): count})
 
 
+def failed_by_kind_fields(
+    failed_by_kind: Mapping[FailureKind, int], prefix: str = "failed"
+) -> dict[str, int]:
+    """Run summary log fields: one <prefix>_<kind> count per FailureKind, e.g. failed_transient.
+
+    Every kind is present, 0 included, so the summary line always has the same shape.
+    """
+    return {f"{prefix}_{kind.value}": failed_by_kind.get(kind, 0) for kind in FailureKind}
+
+
 class RunStoppedEarlyError(Exception):
     """A run stopped part-way through (the original error is the __cause__).
 
@@ -505,6 +515,7 @@ def main() -> None:
         published=counts.published,
         failed=counts.failed,
         not_found=counts.not_found,
+        **failed_by_kind_fields(counts.failed_by_kind),
     )
     # Logs are the only record of failed items, so exit non-zero to let the caller know
     if counts.failed > 0:
