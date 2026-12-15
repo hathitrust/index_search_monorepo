@@ -14,6 +14,7 @@ from ht_queue_service.queue_producer import (
     PublishRefusedError,
     PublishUnroutableError,
 )
+from pika.exceptions import AMQPError, ProbableAuthenticationError
 
 __all__ = [
     "FailureKind",
@@ -22,6 +23,7 @@ __all__ = [
     "classify_failure",
     "failure_log_fields",
     "failure_type",
+    "queue_setup_failure",
 ]
 
 
@@ -51,6 +53,26 @@ _PRODUCER_FAILURES: dict[type[Exception], tuple[FailureKind, str]] = {
     # The record's metadata is larger than the queue allows: it will never be published.
     MessageTooLargeError: (FailureKind.PERMANENT, "message_too_large"),
 }
+
+
+def queue_setup_failure(exc: Exception) -> Exception:
+    """Say why the queue producer could not be built, so the failure can be classified.
+
+    QueueConnection wraps both an unreachable broker and a refused login in one HTError, with the
+    pika error as __cause__. A refused login or an unknown error is a QueueSetupError
+    (CONFIG_ERROR); an unreachable broker is a PublishConnectionError (TRANSIENT). A
+    PublishConnectionError from the producer itself is returned as is.
+    """
+    if isinstance(exc, PublishConnectionError):
+        return exc
+    original = exc.__cause__ if exc.__cause__ is not None else exc
+    wrapped: Exception
+    if isinstance(original, AMQPError) and not isinstance(original, ProbableAuthenticationError):
+        wrapped = PublishConnectionError(str(exc))
+    else:
+        wrapped = QueueSetupError(str(exc))
+    wrapped.__cause__ = exc
+    return wrapped
 
 
 def _producer_failure(exc: Exception) -> tuple[FailureKind, str] | None:

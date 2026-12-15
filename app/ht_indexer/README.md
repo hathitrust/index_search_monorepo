@@ -82,6 +82,9 @@ to separate connection management, channel creation, and queue management respon
           all the documents in the Catalog index.
 * Phase 7: Use threading instead of multiprocessing in document_retriever_service to improve performance.
   * Decoupling QueueConnection from QueueChannelCreator to create a single TCP connection and multiple channels.
+  * The producer, the consumer (generator and indexer services) and the dead-letter replay get their channels from a
+    `QueueConnection` that the caller creates and closes; `ChannelCreator` was removed. The connection accepts messages
+    up to `max_message_size` (pika's own default is 64 MiB).
 * Phase 8: Propagate the use of config.yml to all the services in the application.
 * Phase 9: Refactor the document generator service to improve code maintainability and readability.
   * Added logging and error handling.
@@ -445,7 +448,7 @@ chi.096189208,iau.31858049957305,hvd.32044106262314,chi.096415811,hvd.3204402030
 ```
 
 docker compose exec document-retriever python -m document_retriever_service.run_retriever_service_by_file \
---query_field item --input_document_file document_retriever_service/list_htids_indexer_test.txt
+--query_field item --input_document_file tests/list_htids_indexer_test.txt
 
 ```
 

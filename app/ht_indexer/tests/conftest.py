@@ -1,17 +1,18 @@
 import json
 import os
 import uuid
+from collections.abc import Callable, Generator
 from typing import Any, Protocol
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
-from ht_queue_service.channel_creator import ChannelCreator
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
+from ht_queue_service.queue_producer import QueueProducer
 from ht_queue_service.queue_settings import QueueSettings
-from pika.adapters.blocking_connection import BlockingChannel
+from pika.adapters.thread_safe_connection import Channel
 from pydantic_settings import SettingsConfigDict
 
 current = os.path.dirname(__file__)
@@ -47,6 +48,52 @@ class QueueTestSettings(QueueSettings):
     shutdown_on_empty_queue: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_prefix="RABBITMQ_TEST_")
+
+
+@pytest.fixture
+def queue_settings() -> QueueTestSettings:
+    return QueueTestSettings(
+        rabbitmq_ht_indexer_host="rabbitmq.test",
+        rabbitmq_ht_indexer_username="test",
+        rabbitmq_ht_indexer_password="test",
+    )
+
+
+@pytest.fixture
+def make_queue_connection() -> Generator[Callable[[QueueTestSettings], QueueConnection]]:
+    connections: list[QueueConnection] = []
+
+    def make(settings: QueueTestSettings) -> QueueConnection:
+        connection = QueueConnection(settings)
+        connections.append(connection)
+        return connection
+
+    yield make
+
+    for connection in connections:
+        connection.close()
+
+
+@pytest.fixture
+def fake_pika_connection() -> Generator[MagicMock]:
+    """Fake the connection boundary: QueueConnection and QueueProducer run for real."""
+    with patch("ht_queue_service.queue_connection.Connection") as pika_connection:
+        pika_connection.return_value.is_closed = False
+        yield pika_connection
+
+
+@pytest.fixture
+def make_producer(
+    make_queue_connection: Callable[[QueueTestSettings], QueueConnection],
+) -> Callable[..., QueueProducer]:
+    def make(**overrides: Any) -> QueueProducer:  # Any: forwards arbitrary QueueParams overrides
+        settings = QueueTestSettings(**overrides)
+        connection = make_queue_connection(settings)
+        producer = QueueProducer(settings, queue_connection=connection)
+        producer.channel.pika_channel.queue_purge(producer.queue_manager.queue_name)
+        return producer
+
+    return make
 
 
 @pytest.fixture
@@ -96,6 +143,8 @@ def fake_queue_connection() -> MagicMock:
 
     queue_connection.queue_connection = MagicMock(is_closed=False)
     queue_connection.queue_connection.channel.side_effect = new_channel
+    queue_connection.channel.side_effect = new_channel
+
     return queue_connection
 
 
@@ -108,23 +157,13 @@ class QueueServiceLike(Protocol):
     """Structural type for QueueProducer/QueueMultipleConsumer -- they don't
     share a base class, but both expose this same shape."""
 
-    channel: BlockingChannel | None
-    channel_creator: ChannelCreator
+    channel: Channel | None
+    queue_connection: QueueConnection
     queue_manager: QueueManager
 
 
-def ensure_queue_ready_and_purged(service: QueueServiceLike) -> None:
-    """Make sure the queue exists, then start the test from an empty queue.
-
-    This is the ~5-line "is it ready, reconnect if not, purge" block every queue
-    test re-implemented inline before doing anything else.
-    """
-    if not service.queue_manager.is_ready(service.channel):
-        # is_ready() leaves the channel closed when the queue is missing: open a new one
-        service.channel = service.channel_creator.get_channel()
-        assert service.channel is not None
-        service.channel.confirm_delivery()  # same mode as QueueProducer; harmless for consumers
-        service.queue_manager.set_up_queue(service.channel)
+def purge_queue(service: QueueServiceLike) -> None:
+    """Start the test from an empty queue. The consumer's __init__ already set the queue up."""
     assert service.channel is not None
     service.channel.queue_purge(service.queue_manager.queue_name)
 
@@ -135,8 +174,7 @@ def close_channel_and_connection(service: QueueServiceLike) -> None:
     """
     assert service.channel is not None
     service.channel.close()
-    assert service.channel_creator.connection.queue_connection is not None
-    service.channel_creator.connection.queue_connection.close()
+    service.queue_connection.close()
 
 
 def drain_ht_ids(consumer: QueueMultipleConsumer, timeout: int = 5) -> list[str]:

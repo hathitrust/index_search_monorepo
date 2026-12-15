@@ -1,10 +1,12 @@
 import json
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
-from conftest import QueueTestSettings, close_channel_and_connection, ensure_queue_ready_and_purged
+from conftest import QueueTestSettings, close_channel_and_connection
 from document_generator.document_generator_service import DocumentGeneratorService
+from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import QueueProducer
 
 
@@ -20,20 +22,26 @@ class TestDocumentGeneratorServiceQueueIntegration:
 
     def test_process_batch_consumes_and_acks_message_on_success(
         self,
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         queue_settings = QueueTestSettings(
             queue_name="test_generator_service_consume_success", shutdown_on_empty_queue=True
         )
 
-        producer_instance = QueueProducer(queue_settings)
-        ensure_queue_ready_and_purged(producer_instance)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         message = {"ht_id": "mdp.39015078560292"}
         producer_instance.publish_messages(message)
-        close_channel_and_connection(producer_instance)
 
         db_conn = Mock()
-        service = DocumentGeneratorService(db_conn, queue_settings, None, tgt_local=True)
+        service = DocumentGeneratorService(
+            db_conn,
+            queue_settings,
+            None,
+            tgt_local=True,
+            queue_connection=make_queue_connection(queue_settings),
+        )
 
         with (
             patch.object(
@@ -52,20 +60,26 @@ class TestDocumentGeneratorServiceQueueIntegration:
 
     def test_process_batch_dead_letters_message_on_generation_failure(
         self,
+        make_producer: Callable[..., QueueProducer],
+        make_queue_connection: Callable[..., QueueConnection],
     ) -> None:
         queue_settings = QueueTestSettings(
             queue_name="test_generator_service_consume_failure", shutdown_on_empty_queue=True
         )
 
-        producer_instance = QueueProducer(queue_settings)
-        ensure_queue_ready_and_purged(producer_instance)
+        producer_instance = make_producer(queue_name=queue_settings.queue_name)
 
         message = {"ht_id": "mdp.39015078560292"}
         producer_instance.publish_messages(message)
-        close_channel_and_connection(producer_instance)
 
         db_conn = Mock()
-        service = DocumentGeneratorService(db_conn, queue_settings, None, tgt_local=True)
+        service = DocumentGeneratorService(
+            db_conn,
+            queue_settings,
+            None,
+            tgt_local=True,
+            queue_connection=make_queue_connection(queue_settings),
+        )
 
         with patch.object(
             service, "generate_full_text_entry", side_effect=FileNotFoundError("zip not found")
@@ -76,7 +90,7 @@ class TestDocumentGeneratorServiceQueueIntegration:
 
         # requeue_message=False means the rejected message was dead-lettered, not
         # returned to the main queue -- confirm it landed in the DLQ.
-        dlx_channel = service.channel_creator.get_channel()
+        dlx_channel = service.queue_connection.channel()
         assert dlx_channel is not None
         dlq_name = f"{service.queue_manager.queue_name}_dlq"
         list_ids: list[Any] = []
