@@ -14,7 +14,20 @@ from ht_queue_service.queue_producer import (
     PublishRefusedError,
     PublishUnroutableError,
 )
-from pika.exceptions import AMQPError, ProbableAuthenticationError
+from pika.exceptions import (
+    AMQPError,
+    AuthenticationError,
+    ProbableAccessDeniedError,
+    ProbableAuthenticationError,
+)
+
+# The broker refused our login or our permissions: a rerun will not help until someone fixes the
+# configuration. All of them are AMQPConnectionErrors, so they must be told apart from an outage.
+_LOGIN_REFUSED_ERRORS = (
+    AuthenticationError,
+    ProbableAuthenticationError,
+    ProbableAccessDeniedError,
+)
 
 __all__ = [
     "FailureKind",
@@ -67,7 +80,10 @@ def queue_setup_failure(exc: Exception) -> Exception:
         return exc
     original = exc.__cause__ if exc.__cause__ is not None else exc
     wrapped: Exception
-    if isinstance(original, AMQPError) and not isinstance(original, ProbableAuthenticationError):
+    if isinstance(original, TimeoutError):
+        # The broker did not answer the connection request: a rerun may help
+        wrapped = PublishConnectionError(str(exc))
+    elif isinstance(original, AMQPError) and not isinstance(original, _LOGIN_REFUSED_ERRORS):
         wrapped = PublishConnectionError(str(exc))
     else:
         wrapped = QueueSetupError(str(exc))

@@ -940,11 +940,24 @@ class TestPublishingDocuments:
                 id="queue-connection-broker-unreachable",
             ),
             pytest.param(
-                _ht_error_caused_by(pika.exceptions.ProbableAuthenticationError("bad login")),
-                FailureKind.CONFIG_ERROR,
-                "queue_setup",
-                id="queue-connection-login-refused",
+                _ht_error_caused_by(TimeoutError("broker did not answer")),
+                FailureKind.TRANSIENT,
+                "publish_connection",
+                id="queue-connection-broker-timeout",
             ),
+            *[
+                pytest.param(
+                    _ht_error_caused_by(refused),
+                    FailureKind.CONFIG_ERROR,
+                    "queue_setup",
+                    id=f"queue-connection-{type(refused).__name__}",
+                )
+                for refused in (
+                    pika.exceptions.ProbableAuthenticationError("bad login"),
+                    pika.exceptions.AuthenticationError("bad login"),
+                    pika.exceptions.ProbableAccessDeniedError("no permission"),
+                )
+            ],
         ],
     )
     def test_queue_setup_failure_stops_before_querying_solr_and_counts_by_kind(
