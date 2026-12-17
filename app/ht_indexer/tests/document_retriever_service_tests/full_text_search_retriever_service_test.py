@@ -20,6 +20,7 @@ from conftest import (
 from document_retriever_service import (
     full_text_search_retriever_service as retriever_service_module,
 )
+from document_retriever_service.failure_classifier import FailureKind, classify_failure
 from document_retriever_service.full_text_search_retriever_service import (
     UNPUBLISHED_EVENT,
     ChunkMetadata,
@@ -29,8 +30,13 @@ from document_retriever_service.full_text_search_retriever_service import (
 from document_retriever_service.retriever_arguments import RetrieverServiceArguments
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
 from ht_queue_service.queue_connection import QueueConnection
-from ht_queue_service.queue_producer import PublishConnectionError, QueueProducer
+from ht_queue_service.queue_producer import (
+    PublishConnectionError,
+    PublishUnroutableError,
+    QueueProducer,
+)
 from ht_queue_service.queue_settings import QueueSettings
+from ht_utils.ht_errors import HTError
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.query_maker import make_solr_term_query
@@ -369,6 +375,13 @@ class TestFullTextRetrieverService:
             broken_solr_service.retrieve_documents_from_solr(query)
 
 
+def _ht_error_caused_by(cause: Exception) -> HTError:
+    """An HTError like the one QueueConnection raises, with the pika error as __cause__."""
+    error = HTError("Could not connect to RabbitMQ")
+    error.__cause__ = cause
+    return error
+
+
 class TestQueueProducerConnection:
     @pytest.mark.parametrize(
         ("connect_error", "channel_error", "expected"),
@@ -399,24 +412,27 @@ class TestQueueProducerConnection:
         fake_pika_connection.side_effect = connect_error
         fake_pika_connection.return_value.channel.side_effect = channel_error
 
-        producer = FullTextSearchRetrieverQueueService.get_queue_producer(queue_settings)
+        # A failure is re-raised (after the connection is closed), not swallowed
+        built = False
+        try:
+            producer = FullTextSearchRetrieverQueueService.get_queue_producer(queue_settings)
+            built = isinstance(producer, QueueProducer)
+        except Exception:
+            assert connect_error is not None or channel_error is not None
 
-        assert (
-            isinstance(producer, QueueProducer),
-            fake_pika_connection.return_value.close.call_count,
-        ) == expected
+        assert (built, fake_pika_connection.return_value.close.call_count) == expected
 
-    def test_get_queue_producer_setup_fails_logs_producer_not_created(
+    def test_get_queue_producer_setup_fails_raises_instead_of_returning_none(
         self, fake_pika_connection: MagicMock, queue_settings: QueueSettings
     ) -> None:
-        fake_pika_connection.side_effect = pika.exceptions.AMQPConnectionError("unreachable")
+        error = pika.exceptions.AMQPConnectionError("unreachable")
+        fake_pika_connection.side_effect = error
 
-        with capture_logs() as entries:
+        with pytest.raises(HTError) as raised:
             FullTextSearchRetrieverQueueService.get_queue_producer(queue_settings)
 
-        assert [e["event"] for e in entries if e["log_level"] == "error"][-1].startswith(
-            "Queue producer could not be created: "
-        )
+        # QueueConnection keeps the pika error as the cause, which the classifier relies on
+        assert raised.value.__cause__ is error
 
     @pytest.mark.parametrize(
         ("solr_outcome", "publish_outcome", "raises"),
@@ -569,6 +585,71 @@ class TestMain:
             entries, event="Process=retrieving: run summary", published=1, failed=2, not_found=0
         )
 
+    @staticmethod
+    def _run_main_against_catalog(
+        monkeypatch: pytest.MonkeyPatch, query_stream: MagicMock
+    ) -> tuple[int | str | None, list[Any]]:
+        """Run main() with the real service for one ht_id; only Catalog Solr and the queue
+        producer are mocked."""
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["retriever", "--query_field", "item", "--list_documents", RECORD_HT_IDS[1]],
+        )
+        exit_code: int | str | None = 0
+        with (
+            patch.object(HTSolrConnection, "query_stream", query_stream),
+            patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
+            capture_logs() as entries,
+        ):
+            try:
+                retriever_service_module.main()
+            except SystemExit as exc:
+                exit_code = exc.code
+        return exit_code, entries
+
+    def test_main_unreachable_catalog_summary_shows_transient_failures_and_exits_1(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Catalog Solr is down: the failure is transient (a rerun would help)
+        query_stream = MagicMock(side_effect=requests.exceptions.ConnectionError("refused"))
+
+        exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
+
+        assert exit_code == 1
+        assert_log_entry(
+            entries,
+            event="Process=retrieving: run summary",
+            published=0,
+            failed=1,
+            failed_transient=1,
+            failed_permanent=0,
+            failed_config_error=0,
+        )
+
+    def test_main_one_bad_record_summary_shows_one_permanent_failure_and_exits_1(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Catalog answers, but building the item's metadata fails: the record is bad
+        response = MagicMock()
+        response.content = json.dumps(_solr_output_one_record_five_items()).encode("utf-8")
+        query_stream = MagicMock(return_value=response)
+
+        with _fail_metadata_of("item"):
+            exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
+
+        assert exit_code == 1
+        assert_log_entry(
+            entries,
+            event="Process=retrieving: run summary",
+            published=0,
+            failed=1,
+            not_found=0,
+            failed_transient=0,
+            failed_permanent=1,
+            failed_config_error=0,
+        )
+
 
 class TestLogHtIdsNotInCatalog:
     @staticmethod
@@ -654,7 +735,7 @@ class TestPublishingDocuments:
     @staticmethod
     def _publish_one_metadata_failure() -> PublishCounts:
         return FullTextSearchRetrieverQueueService.publishing_documents(
-            MagicMock(), [], {"mdp.bad": "bad item"}
+            MagicMock(), [], {"mdp.bad": ValueError("bad item")}
         )
 
     @staticmethod
@@ -677,7 +758,7 @@ class TestPublishingDocuments:
     def test_publishing_documents_metadata_failure_counted_as_failed(self) -> None:
         counts = TestPublishingDocuments._publish_one_metadata_failure()
 
-        assert counts == PublishCounts(failed=1)
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
 
     def test_publishing_documents_publish_failure_logs_error_with_ht_id(self) -> None:
         with capture_logs() as entries:
@@ -690,7 +771,9 @@ class TestPublishingDocuments:
     def test_publishing_documents_publish_failure_returns_counts(self) -> None:
         counts = TestPublishingDocuments._publish_one_failed_and_one_succeeded()
 
-        assert counts == PublishCounts(published=1, failed=1)
+        assert counts == PublishCounts(
+            published=1, failed=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
 
     def test_publishing_documents_connection_lost_raises_with_counts_so_far(self) -> None:
         """No reconnect: after a PublishConnectionError the remaining items would fail the same
@@ -711,10 +794,13 @@ class TestPublishingDocuments:
             pytest.raises(retriever_service_module.QueueConnectionLostError) as error,
         ):
             FullTextSearchRetrieverQueueService.publishing_documents(
-                MagicMock(), records, {"mdp.bad": "bad item"}
+                MagicMock(), records, {"mdp.bad": ValueError("bad item")}
             )
 
-        assert error.value.counts == PublishCounts(published=1, failed=1)  # the metadata failure
+        # the metadata failure
+        assert error.value.counts == PublishCounts(
+            published=1, failed=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
         assert error.value.unprocessed == 2  # the failing item and the one after it
         assert publish.call_count == 2  # the third item was never attempted
         assert_log_entry(
@@ -726,9 +812,192 @@ class TestPublishingDocuments:
         )
         assert [e["ht_id"] for e in entries if e["event"] == UNPUBLISHED_EVENT] == ["mdp.2"]
 
+    def test_publishing_documents_publish_failure_adds_to_its_kind_and_logs_it(self) -> None:
+        # No queue bound: a config error, so the count and the log line both say config_error
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_metadata",
+                return_value=({"ht_id": "mdp.1"}, "mdp.1"),
+            ),
+            patch.object(
+                RetrieverServicesUtils,
+                "publish_document",
+                side_effect=PublishUnroutableError("no queue"),
+            ),
+            capture_logs() as entries,
+        ):
+            counts = FullTextSearchRetrieverQueueService.publishing_documents(
+                MagicMock(), [MagicMock()]
+            )
+
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.CONFIG_ERROR: 1})
+        assert_log_entry(
+            entries,
+            event="Error in publishing document",
+            log_level="error",
+            ht_id="mdp.1",
+            failure_kind="config_error",
+            failure_type="publish_unroutable",
+            error="no queue",
+        )
+
+    def test_metadata_failure_adds_to_permanent_and_logs_it(self) -> None:
+        # Building one item's metadata fails: the record is bad, so a rerun would not help
+        bad_ht_id = RECORD_HT_IDS[1]
+        with _fail_metadata_of("item"), capture_logs() as entries:
+            chunk_metadata = FullTextSearchRetrieverQueueService.generate_chunk_metadata(
+                [bad_ht_id], _solr_output_one_record_five_items(), "item"
+            )
+            counts = FullTextSearchRetrieverQueueService.publishing_documents(
+                MagicMock(), chunk_metadata.items, chunk_metadata.failed
+            )
+
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
+        assert_log_entry(
+            entries,
+            event="Error in building catalog metadata for document",
+            log_level="error",
+            ht_id=bad_ht_id,
+            failure_kind="permanent",
+            failure_type="unknown",
+            error="bad item",
+        )
+
+    def test_publishing_documents_without_queue_connection_stops_the_run_as_transient(
+        self,
+    ) -> None:
+        # No queue connection at all: every item would fail the same way, so stop at the first
+        records: list[CatalogItemMetadata] = [MagicMock(ht_id=f"mdp.{i}") for i in range(2)]
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_metadata",
+                side_effect=[({"ht_id": f"mdp.{i}"}, f"mdp.{i}") for i in range(2)],
+            ),
+            pytest.raises(retriever_service_module.QueueConnectionLostError) as error,
+        ):
+            FullTextSearchRetrieverQueueService.publishing_documents(None, records)
+
+        assert error.value.unprocessed == 2
+        assert classify_failure(error.value.cause) is FailureKind.TRANSIENT
+
+    def test_queue_connection_lost_without_a_cause_is_transient(self) -> None:
+        error = retriever_service_module.QueueConnectionLostError("lost", PublishCounts(), 3)
+
+        assert error.failed_counts() == PublishCounts(
+            failed=3, failed_by_kind={FailureKind.TRANSIENT: 3}
+        )
+
+    def test_publishing_documents_unserializable_message_is_permanent_serialization(self) -> None:
+        # The producer raises a plain TypeError for a message json cannot serialize
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_metadata",
+                return_value=({"ht_id": "mdp.1"}, "mdp.1"),
+            ),
+            patch.object(
+                RetrieverServicesUtils,
+                "publish_document",
+                side_effect=TypeError("Object of type set is not JSON serializable"),
+            ),
+            capture_logs() as entries,
+        ):
+            counts = FullTextSearchRetrieverQueueService.publishing_documents(
+                MagicMock(), [MagicMock()]
+            )
+
+        assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
+        assert_log_entry(
+            entries,
+            event="Error in publishing document",
+            ht_id="mdp.1",
+            failure_kind="permanent",
+            failure_type="serialization",
+        )
+
+    @pytest.mark.parametrize(
+        ("setup_error", "expected_kind", "expected_type"),
+        [
+            pytest.param(
+                PublishConnectionError("broker down"),
+                FailureKind.TRANSIENT,
+                "publish_connection",
+                id="rabbitmq-unreachable",
+            ),
+            pytest.param(
+                KeyError("RABBITMQ_HOST"),
+                FailureKind.CONFIG_ERROR,
+                "queue_setup",
+                id="invalid-settings",
+            ),
+            # QueueConnection wraps both of these in an HTError, with the pika error as cause
+            pytest.param(
+                _ht_error_caused_by(pika.exceptions.AMQPConnectionError("unreachable")),
+                FailureKind.TRANSIENT,
+                "publish_connection",
+                id="queue-connection-broker-unreachable",
+            ),
+            pytest.param(
+                _ht_error_caused_by(TimeoutError("broker did not answer")),
+                FailureKind.TRANSIENT,
+                "publish_connection",
+                id="queue-connection-broker-timeout",
+            ),
+            *[
+                pytest.param(
+                    _ht_error_caused_by(refused),
+                    FailureKind.CONFIG_ERROR,
+                    "queue_setup",
+                    id=f"queue-connection-{type(refused).__name__}",
+                )
+                for refused in (
+                    pika.exceptions.ProbableAuthenticationError("bad login"),
+                    pika.exceptions.AuthenticationError("bad login"),
+                    pika.exceptions.ProbableAccessDeniedError("no permission"),
+                )
+            ],
+        ],
+    )
+    def test_queue_setup_failure_stops_before_querying_solr_and_counts_by_kind(
+        self,
+        setup_error: Exception,
+        expected_kind: FailureKind,
+        expected_type: str,
+    ) -> None:
+        solr_conn = mock_solr_conn()
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {})
+        with (
+            patch.object(
+                FullTextSearchRetrieverQueueService, "get_queue_producer", side_effect=setup_error
+            ),
+            capture_logs() as entries,
+            pytest.raises(retriever_service_module.QueueConnectionLostError) as error,
+        ):
+            service.full_text_search_retriever_service(["mdp.1", "mdp.2"], "item")
+
+        solr_conn.query_stream.assert_not_called()
+        assert error.value.failed_counts() == PublishCounts(
+            failed=2, failed_by_kind={expected_kind: 2}
+        )
+        assert_log_entry(
+            entries,
+            event="Unable to set up the queue, stopping the run",
+            log_level="error",
+            failure_kind=expected_kind.value,
+            failure_type=expected_type,
+        )
+        assert [e["ht_id"] for e in entries if e["event"] == UNPUBLISHED_EVENT] == [
+            "mdp.1",
+            "mdp.2",
+        ]
+
     def test_log_unpublished_ids_uses_record_id_in_record_mode(self) -> None:
         with capture_logs() as entries:
-            retriever_service_module.log_unpublished_ids(["008394936", "008394937"], "record")
+            retriever_service_module.log_unpublished_ids(
+                ["008394936", "008394937"], "record", PublishConnectionError("lost")
+            )
 
         assert [e["record_id"] for e in entries] == ["008394936", "008394937"]
         assert all("ht_id" not in e for e in entries)
@@ -825,12 +1094,14 @@ class TestRetrieverPublishCounts:
             patch.object(
                 FullTextSearchRetrieverQueueService,
                 "generate_chunk_metadata",
-                return_value=ChunkMetadata(failed={"mdp.2": "bad item"}),
+                return_value=ChunkMetadata(failed={"mdp.2": ValueError("bad item")}),
             ),
         ):
             counts = service.full_text_search_retriever_service(["mdp.2", "mdp.3"], "item")
 
-        assert counts == PublishCounts(failed=1, not_found=1)
+        assert counts == PublishCounts(
+            failed=1, not_found=1, failed_by_kind={FailureKind.PERMANENT: 1}
+        )
 
     def test_run_retriever_service_threads_failed_batch_counts_its_ids_as_failed(self) -> None:
         service = MagicMock()
@@ -845,7 +1116,10 @@ class TestRetrieverPublishCounts:
             ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
         )
 
-        assert counts == retriever_service_module.PublishCounts(published=2, failed=2)
+        # An unknown error counts as permanent
+        assert counts == retriever_service_module.PublishCounts(
+            published=2, failed=2, failed_by_kind={FailureKind.PERMANENT: 2}
+        )
 
 
 class TestRetrieverSolrTimeout:
@@ -859,6 +1133,42 @@ class TestRetrieverSolrTimeout:
 
         with pytest.raises(requests.exceptions.Timeout):
             service.retrieve_documents_from_solr("ht_id:mdp.1")
+
+    def test_solr_bad_request_counts_only_the_failing_chunk_as_permanent(self) -> None:
+        # Chunk 1 is published; chunk 2 gets a 400 from Solr (a bad id); chunk 3 is never sent.
+        # Only chunk 2 is "bad": the id never tried is transient, so a rerun would help it.
+        bad_request = requests.exceptions.HTTPError(response=MagicMock(status_code=400))
+        response = MagicMock()
+        response.content = json.dumps({"response": {"docs": []}}).encode("utf-8")
+        solr_conn = MagicMock()
+        solr_conn.query_stream = MagicMock(side_effect=[response, bad_request, response])
+        service = FullTextSearchRetrieverQueueService(MagicMock(), solr_conn, {"q": "*:*"})
+
+        with (
+            patch.object(retriever_service_module, "SOLR_BATCH_SIZE", 1),
+            patch.object(FullTextSearchRetrieverQueueService, "get_queue_producer"),
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "generate_chunk_metadata",
+                return_value=ChunkMetadata(),
+            ),
+            patch.object(
+                FullTextSearchRetrieverQueueService, "log_ht_ids_not_in_catalog", return_value=set()
+            ),
+            patch.object(
+                FullTextSearchRetrieverQueueService,
+                "publishing_documents",
+                return_value=PublishCounts(published=1),
+            ),
+            pytest.raises(retriever_service_module.SolrRetrievalError) as error,
+        ):
+            service.full_text_search_retriever_service(["mdp.1", "mdp.2", "mdp.3"], "item")
+
+        assert error.value.unprocessed == 2
+        assert error.value.failed_counts() == PublishCounts(
+            failed=2,
+            failed_by_kind={FailureKind.PERMANENT: 1, FailureKind.TRANSIENT: 1},
+        )
 
     def test_sequential_run_timeout_stops_the_run_after_publishing_earlier_chunks(self) -> None:
         # Chunk 1 is published, chunk 2 times out: the error escapes, so chunk 3 is never tried.
@@ -902,15 +1212,19 @@ class TestRetrieverSolrTimeout:
     ) -> None:
         # Each thread batch (2 ids) published 1 id before the timeout and left 1 unprocessed:
         # the published ids are not counted as failed.
-        service = MagicMock()
-        service.full_text_search_retriever_service.side_effect = (
-            retriever_service_module.SolrRetrievalError(
-                "slow", retriever_service_module.PublishCounts(published=1), 1
-            )
+        error = retriever_service_module.SolrRetrievalError(
+            "slow", retriever_service_module.PublishCounts(published=1), 1
         )
+        # As in full_text_search_retriever_service, which raises it from the requests error
+        error.__cause__ = requests.exceptions.ReadTimeout("slow")
+        service = MagicMock()
+        service.full_text_search_retriever_service.side_effect = error
 
         counts = retriever_service_module.run_retriever_service_threads(
             ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
         )
 
-        assert counts == retriever_service_module.PublishCounts(published=2, failed=2)
+        # A Solr timeout is transient: a rerun would help
+        assert counts == retriever_service_module.PublishCounts(
+            published=2, failed=2, failed_by_kind={FailureKind.TRANSIENT: 2}
+        )

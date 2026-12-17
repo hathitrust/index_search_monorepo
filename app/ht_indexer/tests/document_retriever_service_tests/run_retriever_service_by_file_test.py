@@ -15,6 +15,7 @@ from conftest import (
     drain_ht_ids,
 )
 from document_retriever_service import run_retriever_service_by_file as by_file_module
+from document_retriever_service.failure_classifier import FailureKind
 from document_retriever_service.full_text_search_retriever_service import (
     UNPUBLISHED_EVENT,
     PublishCounts,
@@ -24,6 +25,7 @@ from document_retriever_service.ht_status_retriever_service import get_non_proce
 from document_retriever_service.retriever_arguments import RetrieverServiceByFileArguments
 from document_retriever_service.run_retriever_service_by_file import retrieve_documents_by_file
 from ht_queue_service.queue_connection import QueueConnection
+from ht_queue_service.queue_producer import PublishConnectionError
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.testing import assert_log_entry, capture_logs
@@ -54,7 +56,7 @@ def run(tmp_path: Path) -> SimpleNamespace:
         with capture_logs() as captured_logs:
             service = service_cls.return_value
             service.full_text_search_retriever_service.return_value = PublishCounts(
-                published=1, failed=1, not_found=1
+                published=1, failed=1, not_found=1, failed_by_kind={FailureKind.PERMANENT: 1}
             )
             summary = retrieve_documents_by_file(
                 MagicMock(),
@@ -271,9 +273,10 @@ class TestRetrieveDocumentsByFileStoppedRun:
             capture_logs() as entries,
         ):
             service = service_cls.return_value
-            service.full_text_search_retriever_service.side_effect = QueueConnectionLostError(
-                "lost", PublishCounts(published=3), 197
-            )
+            error = QueueConnectionLostError("lost", PublishCounts(published=3), 197)
+            # As in publishing_documents, which raises it from the producer's error
+            error.__cause__ = PublishConnectionError("lost")
+            service.full_text_search_retriever_service.side_effect = error
             summary = retrieve_documents_by_file(
                 MagicMock(),
                 "item",
@@ -288,6 +291,8 @@ class TestRetrieveDocumentsByFileStoppedRun:
         assert service.full_text_search_retriever_service.call_count == 1
         assert summary.seeded == 3
         assert summary.errors == 197 + 250
+        # The queue was down: a rerun would help
+        assert summary.errors_by_kind == {FailureKind.TRANSIENT: 197 + 250}
         # The 250 ids of the batches never started are logged one by one (the first batch is not)
         first_batch = service.full_text_search_retriever_service.call_args.args[0]
         logged = [e["ht_id"] for e in entries if e["event"] == UNPUBLISHED_EVENT]
@@ -331,6 +336,7 @@ class TestRetrieveDocumentsByFileSummary:
             seeded=1,
             errors=1,
             not_found=1,
+            errors_by_kind={FailureKind.PERMANENT: 1},
         )
 
     def test_logs_summary_line(self, run: SimpleNamespace) -> None:
@@ -344,6 +350,9 @@ class TestRetrieveDocumentsByFileSummary:
             seeded=1,
             errors=1,
             not_found=1,
+            errors_transient=0,
+            errors_permanent=1,
+            errors_config_error=0,
             log_level="info",
         )
 
