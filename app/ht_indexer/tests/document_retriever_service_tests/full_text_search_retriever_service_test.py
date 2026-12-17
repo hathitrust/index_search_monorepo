@@ -31,6 +31,7 @@ from document_retriever_service.retriever_arguments import RetrieverServiceArgum
 from document_retriever_service.retriever_services_utils import RetrieverServicesUtils
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import (
+    MessageSerializationError,
     PublishConnectionError,
     PublishUnroutableError,
     QueueProducer,
@@ -890,7 +891,6 @@ class TestPublishingDocuments:
         )
 
     def test_publishing_documents_unserializable_message_is_permanent_serialization(self) -> None:
-        # The producer raises a plain TypeError for a message json cannot serialize
         with (
             patch.object(
                 FullTextSearchRetrieverQueueService,
@@ -900,7 +900,7 @@ class TestPublishingDocuments:
             patch.object(
                 RetrieverServicesUtils,
                 "publish_document",
-                side_effect=TypeError("Object of type set is not JSON serializable"),
+                side_effect=MessageSerializationError("not JSON serializable"),
             ),
             capture_logs() as entries,
         ):

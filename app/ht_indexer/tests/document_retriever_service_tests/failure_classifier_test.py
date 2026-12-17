@@ -4,12 +4,12 @@ import pytest
 import requests
 from document_retriever_service.failure_classifier import (
     FailureKind,
-    MessageSerializationError,
     QueueSetupError,
     classify_failure,
     failure_type,
 )
 from ht_queue_service.queue_producer import (
+    MessageSerializationError,
     MessageTooLargeError,
     PublishConnectionError,
     PublishRefusedError,

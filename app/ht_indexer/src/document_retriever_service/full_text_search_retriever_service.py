@@ -21,7 +21,6 @@ from ht_utils.query_maker import make_solr_term_query
 
 from document_retriever_service.failure_classifier import (
     FailureKind,
-    MessageSerializationError,
     classify_failure,
     failure_log_fields,
     queue_setup_failure,
@@ -257,15 +256,10 @@ class FullTextSearchRetrieverQueueService:
                 ) from e
 
             except Exception as e:
-                error = e
-                if isinstance(e, TypeError | ValueError):
-                    # The producer documents these as "cannot be serialized to JSON"
-                    error = MessageSerializationError(str(e))
-                    error.__cause__ = e
                 logger.error(
-                    "Error in publishing document", ht_id=item_id, **failure_log_fields(error)
+                    "Error in publishing document", ht_id=item_id, **failure_log_fields(e)
                 )
-                counts += PublishCounts.failures(error)
+                counts += PublishCounts.failures(e)
 
         return counts + metadata_counts
 
