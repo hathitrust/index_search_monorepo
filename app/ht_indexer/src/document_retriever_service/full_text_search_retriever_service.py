@@ -256,9 +256,7 @@ class FullTextSearchRetrieverQueueService:
                 ) from e
 
             except Exception as e:
-                logger.error(
-                    "Error in publishing document", ht_id=item_id, **failure_log_fields(e)
-                )
+                logger.error("Error in publishing document", ht_id=item_id, **failure_log_fields(e))
                 counts += PublishCounts.failures(e)
 
         return counts + metadata_counts

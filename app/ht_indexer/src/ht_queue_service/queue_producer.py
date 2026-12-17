@@ -271,7 +271,9 @@ class QueueProducer:
                 error=str(json_err),
                 exc_info=True,
             )
-            raise MessageSerializationError(f"Message ht_id={ht_id} cannot be serialized to JSON: {json_err}") from json_err
+            raise MessageSerializationError(
+                f"Message ht_id={ht_id} cannot be serialized to JSON: {json_err}"
+            ) from json_err
 
         size = len(body)
         limit = self.queue_manager.max_message_size
