@@ -3,8 +3,8 @@ import sys
 import time
 from typing import Any
 
-import requests
 from ht_queue_service.queue_connection import QueueConnection
+from ht_queue_service.queue_message import MessageResult, Outcome, QueueMessage
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
 from ht_queue_service.retry_policy import RetryPolicy
@@ -13,13 +13,9 @@ from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import get_error_message_by_document, get_queue_message_id
 from pika.adapters.thread_safe_connection import Channel
 
-from .failure_classifier import (
-    UNAVAILABLE_STATUS_CODES,
-    FailureKind,
-    classify_failure,
-    failure_type,
-)
+from .failure_classifier import classify_failure
 from .indexer_arguments import IndexerServiceArguments
+from .indexer_handler import IndexerHandler
 
 logger = get_ht_logger(name=__name__)
 
@@ -28,10 +24,6 @@ _FREE_TEXT_FIELDS = {"error", "error_detail"}
 
 
 class DocumentIndexerQueueService(QueueMultipleConsumer):
-    # A failed request logs at most this many ids. --batch_size can be up to 65535, and a line that
-    # long may be dropped by the log system. `docs` always has the full count.
-    MAX_LOGGED_IDS = 100
-
     def __init__(
         self,
         solr_conn: HTSolrConnection,
@@ -45,7 +37,6 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         """
         # Call the parent class constructor that initializes the connection to the queue
         super().__init__(queue_settings, queue_connection)
-        self.solr_conn = solr_conn
 
         # How many times a message may be put back after Solr answered its own request with a 5xx
         self.retry_policy = RetryPolicy(queue_settings.max_retries)
@@ -53,6 +44,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         self.retried_in_batch = 0
         self.consecutive_retry_batches = 0
         self.logger = logger.bind()
+        self.handler = IndexerHandler(solr_conn, self.logger)
 
     @staticmethod
     def _message_key(message: dict[str, Any]) -> str:
@@ -90,39 +82,6 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         # while it is doing I/O. If the heartbeat is ever enabled (> 0), revisit this: sleep in
         # shorter steps, or with the connection's own sleep() so heartbeats keep being processed.
         time.sleep(delay)
-
-    def _index(self, documents: list[dict[str, Any]]) -> None:
-        """Send documents to Solr in one request. Raises if the request or the response fails."""
-        start_time = time.time()
-        response = self.solr_conn.index_documents(documents)
-
-        for i in documents:
-            self.logger.info("document_indexed", ht_id=get_queue_message_id(i))
-
-        self.logger.info(
-            "batch_indexed",
-            item_count=len(documents),
-            http_status=response.status_code,
-            seconds=time.time() - start_time,
-        )
-
-    def _log_solr_failure(
-        self, scope: str, documents: list[dict[str, Any]], error: Exception
-    ) -> None:
-        """Log a failed request to Solr with the ids of the messages that were in it (the first
-        MAX_LOGGED_IDS), so a timeout or an outage can be traced to the items it affected.
-        """
-        self.logger.error(
-            "solr_request_failed",
-            scope=scope,
-            docs=len(documents),
-            ht_ids=[
-                get_queue_message_id(document) for document in documents[: self.MAX_LOGGED_IDS]
-            ],
-            failure_kind=classify_failure(error).value,
-            failure_type=failure_type(error),
-            error=str(error),
-        )
 
     def _attempt_label(self, message: dict[str, Any]) -> str:
         return self.retry_policy.attempt_label(self._message_key(message))
@@ -174,11 +133,8 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
     def process_batch(self, batch: list[dict[str, Any]], delivery_tags: list[int]) -> bool:
         """Process a batch of messages from the queue.
 
-        If the whole batch is indexed, acknowledge every message.
-        If it fails, work out why (see failure_classifier):
-        * Solr is unreachable or rejects our credentials: put the whole batch back on the queue.
-        * Otherwise try each document on its own. Acknowledge the ones that work, dead-letter the
-          ones Solr rejects as bad, and put back the ones that hit a temporary error.
+        IndexerHandler decides what should happen to each message; each decision is applied
+        before the handler moves on to the next document.
 
         :param batch: List of messages to process
         :param delivery_tags: List of delivery tags to acknowledge
@@ -189,81 +145,38 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         channel = self.channel
         self.retried_in_batch = 0
 
-        try:
-            self._index(batch)
-        except Exception as e:
-            self._log_solr_failure("batch", batch, e)
-            all_acked = self._handle_failed_batch(batch, delivery_tags, e, channel)
-        else:
-            for message, delivery_tag in zip(batch, delivery_tags, strict=True):
-                self._ack(message, delivery_tag, channel)
-            all_acked = True
+        messages = [
+            QueueMessage(body, delivery_tag)
+            for body, delivery_tag in zip(batch, delivery_tags, strict=True)
+        ]
+        all_acked = True
+        for result in self.handler.handle_batch(messages):
+            self._settle(result, channel)
+            all_acked = all_acked and result.outcome is Outcome.ACK
 
         batch.clear()
         delivery_tags.clear()
         self._backoff()
         return all_acked
 
-    def _handle_failed_batch(
-        self,
-        batch: list[dict[str, Any]],
-        delivery_tags: list[int],
-        error: Exception,
-        channel: Channel,
-    ) -> bool:
-        """Decide what to do with each message after the batch request failed.
-        :return: True if every message was acknowledged, False otherwise
-        """
-        if _solr_cannot_be_used(error):
-            # Posting each document alone would fail the same way.
-            for message, delivery_tag in zip(batch, delivery_tags, strict=True):
+    def _settle(self, result: MessageResult, channel: Channel) -> None:
+        """Ack, requeue or dead-letter one message according to the handler's decision."""
+        message, delivery_tag = result.message.body, result.message.delivery_tag
+        if result.outcome is Outcome.ACK:
+            self._ack(message, delivery_tag, channel)
+            return
+        error = result.error
+        if error is None:
+            raise ValueError(f"A {result.outcome.name} result needs the error that caused it")
+        match result.outcome:
+            case Outcome.BACKOFF:
                 self._retry(message, delivery_tag, error, channel)
-            return False
-
-        all_acked = True
-        # Set once Solr stops being usable mid-way, so the rest are put back without a request.
-        blocked_by: Exception | None = None
-        for message, delivery_tag in zip(batch, delivery_tags, strict=True):
-            if blocked_by is not None:
-                all_acked = False
-                self._retry(message, delivery_tag, blocked_by, channel)
-                continue
-            try:
-                self._index([message])
-            except Exception as doc_error:
-                all_acked = False
-                self._log_solr_failure("document", [message], doc_error)
-                if classify_failure(doc_error) is FailureKind.PERMANENT:
-                    self._dead_letter(message, delivery_tag, doc_error, channel)
-                elif _solr_cannot_be_used(doc_error):
-                    # Not the message's fault, so this attempt is not counted against it.
-                    self._retry(message, delivery_tag, doc_error, channel)
-                    blocked_by = doc_error
-                elif self._exceeded_max_retries(message):
-                    # Solr keeps answering this one document with a 5xx: treat it as a poison message.
-                    self._dead_letter(
-                        message, delivery_tag, doc_error, channel, reason="retries_exhausted"
-                    )
-                else:
-                    self._retry(message, delivery_tag, doc_error, channel, counted=True)
-            else:
-                self._ack(message, delivery_tag, channel)
-        return all_acked
-
-
-def _solr_cannot_be_used(error: Exception) -> bool:
-    """True when retrying a single document is pointless: Solr is unreachable (no HTTP answer at
-    all), says it is unavailable (429/502/503/504), or is refusing our credentials. Any other 5xx
-    answer is not included, since one bad document can cause it.
-    """
-    kind = classify_failure(error)
-    if kind is FailureKind.CONFIG_ERROR:
-        return True
-    if kind is not FailureKind.TRANSIENT:
-        return False
-    if not isinstance(error, requests.exceptions.HTTPError):
-        return True
-    return error.response is not None and error.response.status_code in UNAVAILABLE_STATUS_CODES
+            case Outcome.DEAD_LETTER:
+                self._dead_letter(message, delivery_tag, error, channel)
+            case Outcome.RETRY if self._exceeded_max_retries(message):
+                self._dead_letter(message, delivery_tag, error, channel, reason="retries_exhausted")
+            case Outcome.RETRY:
+                self._retry(message, delivery_tag, error, channel, counted=True)
 
 
 def start_service(
