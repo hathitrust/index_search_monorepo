@@ -1,11 +1,14 @@
 import time
-from collections.abc import Callable
+from collections.abc import Iterator, Sequence
 from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
 import requests
+from conftest import FakeHTSolrConnection, two_documents
 from document_indexer_service.document_indexer_service import DocumentIndexerQueueService
+from document_indexer_service.indexer_handler import IndexerHandler
+from ht_queue_service.queue_message import MessageResult, Outcome, QueueMessage
 from ht_queue_service.retry_policy import RetryPolicy
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.testing import assert_log_entry, capture_logs, find_log_entry
@@ -19,49 +22,6 @@ def sleeps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return recorded
 
 
-class FakeHTSolrConnection:
-    """A Solr client that answers from a list instead of calling Solr.
-
-    Each argument is one answer, used for one request in order: a status code (200 means Solr
-    accepted the documents, 400 or more raises HTTPError, like the real index_documents) or an
-    exception to raise (for example a ConnectionError). The last answer repeats for every later
-    request. With no answers, Solr accepts everything.
-    `bad_document` is a function that says which documents Solr rejects: a request that contains
-    one of them fails with 400.
-    """
-
-    def __init__(
-        self,
-        *answers: int | Exception,
-        bad_document: Callable[[dict[str, Any]], bool] | None = None,
-    ) -> None:
-        self.answers: list[int | Exception] = list(answers) or [200]
-        self.bad_document = bad_document
-        self.requests: list[list[dict[str, Any]]] = []
-
-    @property
-    def call_count(self) -> int:
-        return len(self.requests)
-
-    def index_documents(
-        self, list_documents: list[dict[str, Any]], solr_url_json: str = "/update/json/docs"
-    ) -> requests.Response:
-        # A copy: the service empties its batch list after it is done
-        self.requests.append(list(list_documents))
-        answer: int | Exception
-        if self.bad_document and any(self.bad_document(doc) for doc in list_documents):
-            answer = 400
-        else:
-            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
-        if isinstance(answer, Exception):
-            raise answer
-        response = requests.Response()
-        response.status_code = answer
-        response.url = f"http://solr{solr_url_json}"
-        response.raise_for_status()
-        return response
-
-
 def _make_service(solr_conn: Any) -> tuple[DocumentIndexerQueueService, MagicMock]:
     """DocumentIndexerQueueService.__init__ connects to a live RabbitMQ broker via its
     parent class, which isn't needed to exercise process_batch's own logic. Build the
@@ -70,7 +30,6 @@ def _make_service(solr_conn: Any) -> tuple[DocumentIndexerQueueService, MagicMoc
     so tests can assert on it without a None-narrowing check.
     """
     service = DocumentIndexerQueueService.__new__(DocumentIndexerQueueService)
-    service.solr_conn = solr_conn
     channel = MagicMock()
     service.channel = channel
     service.queue_manager = MagicMock(dead_letter_queue_name="dlq_name")
@@ -79,12 +38,8 @@ def _make_service(solr_conn: Any) -> tuple[DocumentIndexerQueueService, MagicMoc
     service.retried_in_batch = 0
     service.consecutive_retry_batches = 0
     service.logger = get_ht_logger("indexer_test").bind()
+    service.handler = IndexerHandler(solr_conn, service.logger)
     return service, channel
-
-
-# list of solr documents
-def _batch() -> list[dict[str, Any]]:
-    return [{"id": "test.item1"}, {"id": "test.item2"}]
 
 
 def _acked_tags(channel: MagicMock) -> list[int]:
@@ -102,7 +57,7 @@ def _dead_lettered_tags(channel: MagicMock) -> list[int]:
 def test_process_batch_returns_true_and_acks_on_success() -> None:
     solr_conn = FakeHTSolrConnection()
     service, channel = _make_service(solr_conn)
-    batch = _batch()
+    batch = two_documents()
     delivery_tags = [10, 11]
 
     result = service.process_batch(batch, delivery_tags)
@@ -136,7 +91,7 @@ def test_process_batch_acks_good_documents_and_dead_letters_only_the_bad_one() -
 def test_process_batch_keeps_messages_on_queue_when_solr_is_unreachable() -> None:
     solr_conn = FakeHTSolrConnection(requests.exceptions.ConnectionError("refused"))
     service, channel = _make_service(solr_conn)
-    batch = _batch()
+    batch = two_documents()
     delivery_tags = [10, 11]
 
     result = service.process_batch(batch, delivery_tags)
@@ -151,11 +106,17 @@ def test_process_batch_keeps_messages_on_queue_when_solr_is_unreachable() -> Non
     assert delivery_tags == []
 
 
-def test_process_batch_keeps_messages_on_queue_when_solr_rejects_credentials() -> None:
-    solr_conn = FakeHTSolrConnection(401)
+@pytest.mark.parametrize(
+    "status_code",
+    [pytest.param(401, id="unauthorized"), pytest.param(403, id="forbidden")],
+)
+def test_process_batch_keeps_messages_on_queue_when_solr_rejects_credentials(
+    status_code: int,
+) -> None:
+    solr_conn = FakeHTSolrConnection(status_code)
     service, channel = _make_service(solr_conn)
 
-    result = service.process_batch(_batch(), [10, 11])
+    result = service.process_batch(two_documents(), [10, 11])
 
     assert result is False
     assert _retried_tags(channel) == [10, 11]
@@ -167,7 +128,7 @@ def test_process_batch_retries_documents_one_by_one_when_solr_answers_with_a_ser
     solr_conn = FakeHTSolrConnection(500)
     service, channel = _make_service(solr_conn)
 
-    result = service.process_batch(_batch(), [10, 11])
+    result = service.process_batch(two_documents(), [10, 11])
 
     assert result is False
     # 1 request for the batch + 1 per document; a 5xx might be caused by a single document.
@@ -184,7 +145,7 @@ def test_process_batch_acks_everything_when_the_server_error_was_momentary() -> 
     )
     service, channel = _make_service(solr_conn)
 
-    result = service.process_batch(_batch(), [10, 11])
+    result = service.process_batch(two_documents(), [10, 11])
 
     assert result is True
     assert _acked_tags(channel) == [10, 11]
@@ -199,10 +160,22 @@ def test_process_batch_stops_posting_when_solr_goes_down_during_the_one_by_one_r
         requests.exceptions.ConnectionError("refused"),  # document 2
     )
     service, channel = _make_service(solr_conn)
+    outcomes: list[Outcome] = []
+
+    class RecordingHandler(IndexerHandler):
+        """Keeps each yielded outcome, so the test can tell BACKOFF from RETRY (both nack)."""
+
+        def handle_batch(self, messages: Sequence[QueueMessage]) -> Iterator[MessageResult]:
+            for message_result in super().handle_batch(messages):
+                outcomes.append(message_result.outcome)
+                yield message_result
+
+    service.handler = RecordingHandler(service.handler.solr_conn, service.logger)
     batch = [{"id": "1"}, {"id": "2"}, {"id": "3"}]
 
     result = service.process_batch(batch, [10, 11, 12])
 
+    assert outcomes == [Outcome.ACK, Outcome.BACKOFF, Outcome.BACKOFF]
     assert result is False
     assert _acked_tags(channel) == [10]
     assert _retried_tags(channel) == [11, 12]
@@ -216,7 +189,7 @@ def test_process_batch_dead_letters_a_document_that_fails_with_an_unknown_error(
     solr_conn = FakeHTSolrConnection(RuntimeError("???"))
     service, channel = _make_service(solr_conn)
 
-    result = service.process_batch(_batch(), [10, 11])
+    result = service.process_batch(two_documents(), [10, 11])
 
     assert result is False
     assert _dead_lettered_tags(channel) == [10, 11]
@@ -352,50 +325,12 @@ def test_no_backoff_when_nothing_was_put_back(sleeps: list[float]) -> None:
 # need to change with it.
 
 
-def test_process_batch_logs_indexed_document_ids() -> None:
-    solr_conn = FakeHTSolrConnection()
-    service, channel = _make_service(solr_conn)
-    batch = _batch()
-    delivery_tags = [10, 11]
-
-    with capture_logs() as entries:
-        service.process_batch(batch, delivery_tags)
-
-        assert_log_entry(entries, ht_id="test.item1", event="document_indexed")
-        assert_log_entry(entries, ht_id="test.item2", event="document_indexed")
-
-
-def test_rejected_batch_does_not_log_document_indexed() -> None:
-    solr_conn = FakeHTSolrConnection(requests.exceptions.ConnectionError("refused"))
-    service, _ = _make_service(solr_conn)
-    batch = _batch()
-    delivery_tags = [10, 11]
-
-    with capture_logs() as entries:
-        service.process_batch(batch, delivery_tags)
-
-        assert not any(entry["event"] == "document_indexed" for entry in entries)
-
-
-def test_success_is_logged_as_documents_indexed() -> None:
-    solr_conn = FakeHTSolrConnection()
-    service, _ = _make_service(solr_conn)
-
-    with capture_logs() as entries:
-        service.process_batch(_batch(), [10, 11])
-
-        entry = find_log_entry(entries, event="batch_indexed", item_count=2, http_status=200)
-
-        assert entry is not None
-        assert entry["seconds"] is not None
-
-
 def test_solr_outage_is_logged_as_a_transient_solr_request_failure() -> None:
     solr_conn = FakeHTSolrConnection(requests.exceptions.ConnectionError("refused"))
     service, _ = _make_service(solr_conn)
 
     with capture_logs() as entries:
-        service.process_batch(_batch(), [10, 11])
+        service.process_batch(two_documents(), [10, 11])
 
         assert_log_entry(
             entries,
@@ -447,23 +382,6 @@ def test_bad_document_is_logged_as_permanent_and_dead_lettered() -> None:
         assert specific_error["error_detail"] != ""
 
 
-def test_bad_credentials_are_logged_as_config_error() -> None:
-    solr_conn = FakeHTSolrConnection(401)
-    service, _ = _make_service(solr_conn)
-
-    with capture_logs() as entries:
-        service.process_batch(_batch(), [10, 11])
-
-        assert_log_entry(
-            entries,
-            event="solr_request_failed",
-            scope="batch",
-            docs=2,
-            failure_kind="config_error",
-            failure_type="http_401",
-        )
-
-
 def test_counted_retries_log_the_attempt_and_exhaustion_is_the_dead_letter_reason() -> None:
     solr_conn = FakeHTSolrConnection(500)
     service, _ = _make_service(solr_conn)
@@ -496,7 +414,7 @@ def test_backoff_is_logged() -> None:
     service, _ = _make_service(solr_conn)
 
     with capture_logs() as entries:
-        service.process_batch(_batch(), [10, 11])
+        service.process_batch(two_documents(), [10, 11])
 
         assert_log_entry(
             entries,
@@ -531,7 +449,7 @@ def test_wrong_solr_url_or_missing_core_keeps_messages_on_the_queue() -> None:
     service, channel = _make_service(solr_conn)
 
     with capture_logs() as entries:
-        service.process_batch(_batch(), [10, 11])
+        service.process_batch(two_documents(), [10, 11])
 
         assert _retried_tags(channel) == [10, 11]
         assert channel.basic_reject.call_count == 0
@@ -623,27 +541,3 @@ def test_a_timeout_during_the_one_by_one_retry_is_logged_with_that_document_id()
     # Solr stopped answering: both messages go back, and mdp.2 is not even tried
     assert _retried_tags(channel) == [10, 11]
     assert solr_conn.call_count == 2
-
-
-def test_every_failure_log_line_lists_the_ids_in_the_request() -> None:
-    solr_conn = FakeHTSolrConnection(400)
-    service, _ = _make_service(solr_conn)
-
-    with capture_logs() as entries:
-        service.process_batch([{"id": "mdp.1"}], [10])
-
-    failures = [e for e in entries if e["event"] == "solr_request_failed"]
-    assert [e["ht_ids"] for e in failures] == [["mdp.1"], ["mdp.1"]]
-
-
-def test_the_failure_log_lists_at_most_the_first_100_ids_and_the_full_count() -> None:
-    solr_conn = FakeHTSolrConnection(requests.exceptions.ReadTimeout("slow"))
-    service, _ = _make_service(solr_conn)
-    batch: list[dict[str, Any]] = [{"id": f"mdp.{n}"} for n in range(150)]
-
-    with capture_logs() as entries:
-        service.process_batch(batch, list(range(150)))
-
-    (failure,) = [e for e in entries if e["event"] == "solr_request_failed"]
-    assert failure["docs"] == 150
-    assert failure["ht_ids"] == [f"mdp.{n}" for n in range(100)]

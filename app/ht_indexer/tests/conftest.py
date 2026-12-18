@@ -6,6 +6,7 @@ from typing import Any, Protocol
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
@@ -193,3 +194,51 @@ def drain_ht_ids(consumer: QueueMultipleConsumer, timeout: int = 5) -> list[str]
         else:
             break
     return ht_ids
+
+
+class FakeHTSolrConnection:
+    """A Solr client that answers from a list instead of calling Solr.
+
+    Each argument is one answer, used for one request in order: a status code (200 means Solr
+    accepted the documents, 400 or more raises HTTPError, like the real index_documents) or an
+    exception to raise (for example a ConnectionError). The last answer repeats for every later
+    request. With no answers, Solr accepts everything.
+    `bad_document` is a function that says which documents Solr rejects: a request that contains
+    one of them fails with 400.
+    """
+
+    def __init__(
+        self,
+        *answers: int | Exception,
+        bad_document: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> None:
+        self.answers: list[int | Exception] = list(answers) or [200]
+        self.bad_document = bad_document
+        self.requests: list[list[dict[str, Any]]] = []
+
+    @property
+    def call_count(self) -> int:
+        return len(self.requests)
+
+    def index_documents(
+        self, list_documents: list[dict[str, Any]], solr_url_json: str = "/update/json/docs"
+    ) -> requests.Response:
+        # A copy: the service empties its batch list after it is done
+        self.requests.append(list(list_documents))
+        answer: int | Exception
+        if self.bad_document and any(self.bad_document(doc) for doc in list_documents):
+            answer = 400
+        else:
+            answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        response = requests.Response()
+        response.status_code = answer
+        response.url = f"http://solr{solr_url_json}"
+        response.raise_for_status()
+        return response
+
+
+def two_documents() -> list[dict[str, Any]]:
+    """Two Solr documents, as the indexer reads them from the queue."""
+    return [{"id": "test.item1"}, {"id": "test.item2"}]
