@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Final
 
 import requests
 from catalog_metadata.catalog_metadata import CatalogItemMetadata, CatalogRecordMetadata
@@ -159,6 +159,18 @@ class ChunkMetadata:
     failed: dict[str, Exception] = field(default_factory=dict)  # ht_id -> error
 
 
+class DocumentRetrieverEvent:
+    """Constants for logger.info and logger.error events"""
+
+    CHUNK_METADATA_INFO_EVENT: Final[str] = "chunk_metadata"
+    GENERATE_METADATA_INFO_EVENT: Final[str] = "generate_metadata"
+    MAIN_INFO_EVENT: Final[str] = "main"
+    MAIN_SUMMARY_INFO_EVENT: Final[str] = "main_summary"
+    NOTHING_TO_PROCESS_INFO_EVENT: Final[str] = "nothing_to_process"
+    PUBLISHING_DOCUMENT_INFO_EVENT: Final[str] = "publishing_document"
+    THREADS_DONE_INFO_EVENT: Final[str] = "threads_done"
+
+
 # TODO consider renaming? DocumentRetrieverQueueService? CatalogRetrieverQueueService?
 class FullTextSearchRetrieverQueueService:
     """
@@ -206,7 +218,9 @@ class FullTextSearchRetrieverQueueService:
         """Generate the metadata and the ht_id of the document to be published in the queue"""
 
         item_id = record.ht_id
-        logger.info("Processing document", ht_id=item_id)
+        # TODO: setting this as a @classmethod would let us use `cls` instead of spelling
+        # out the class name.
+        logger.info(DocumentRetrieverEvent.GENERATE_METADATA_INFO_EVENT, ht_id=item_id)
 
         item_metadata = record.metadata
         item_metadata["ht_id"] = item_id
@@ -228,7 +242,7 @@ class FullTextSearchRetrieverQueueService:
 
         for index, record in enumerate(result):
             item_metadata, item_id = FullTextSearchRetrieverQueueService.generate_metadata(record)
-            logger.info("Publishing document", ht_id=item_id)
+            logger.info(DocumentRetrieverEvent.PUBLISHING_DOCUMENT_INFO_EVENT, ht_id=item_id)
 
             try:
                 if queue_producer_conn is None:
@@ -427,8 +441,11 @@ class FullTextSearchRetrieverQueueService:
                     )
                     counts += PublishCounts(not_found=len(not_found))
 
-                logger.info(f"Metadata generator: Total items = {len(chunk_metadata.items)}.")
-                logger.info(f"Metadata generator: Total time = {time.time() - start_time}")
+                logger.info(
+                    DocumentRetrieverEvent.CHUNK_METADATA_INFO_EVENT,
+                    total_items=len(chunk_metadata.items),
+                    total_time=(time.time() - start_time),
+                )
 
                 # Publish the documents in the queue; metadata failures are recorded as failed
                 try:
@@ -475,7 +492,7 @@ def run_retriever_service_threads(
     total_documents = len(list_documents)
 
     if total_documents <= 0:
-        logger.info("Nothing to process")
+        logger.info(DocumentRetrieverEvent.NOTHING_TO_PROCESS_INFO_EVENT)
         return PublishCounts()
 
     batch_size = round(total_documents / max_workers + 0.5)
@@ -521,7 +538,7 @@ def run_retriever_service_threads(
                 counts += PublishCounts.failures(e, len(batch))
 
     logger.info(
-        f"Threading=retrieving: Total time to retrieve documents {time.time() - start_time:.10f}"
+        DocumentRetrieverEvent.THREADS_DONE_INFO_EVENT, total_time=(time.time() - start_time)
     )
     return counts
 
@@ -545,7 +562,7 @@ def main() -> None:
 
     by_field = init_args_obj.query_field
 
-    logger.info(f"Process=retrieving: Total of documents to process {len(list_documents)}")
+    logger.info(DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=len(list_documents))
 
     if init_args_obj.parallelize:
         counts = run_retriever_service_threads(
@@ -567,7 +584,7 @@ def main() -> None:
             counts = e.counts + e.failed_counts()
 
     logger.info(
-        "Process=retrieving: run summary",
+        DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
         published=counts.published,
         failed=counts.failed,
         not_found=counts.not_found,
