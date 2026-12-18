@@ -1,11 +1,12 @@
 import time
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import requests
 from document_indexer_service.document_indexer_service import DocumentIndexerQueueService
+from ht_queue_service.retry_policy import RetryPolicy
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.testing import assert_log_entry, capture_logs, find_log_entry
 
@@ -74,8 +75,7 @@ def _make_service(solr_conn: Any) -> tuple[DocumentIndexerQueueService, MagicMoc
     service.channel = channel
     service.queue_manager = MagicMock(dead_letter_queue_name="dlq_name")
     service.requeue_message = False
-    service.max_retries = 5
-    service.retry_attempts = {}
+    service.retry_policy = RetryPolicy(max_retries=5)
     service.retried_in_batch = 0
     service.consecutive_retry_batches = 0
     service.logger = get_ht_logger("indexer_test").bind()
@@ -223,6 +223,40 @@ def test_process_batch_dead_letters_a_document_that_fails_with_an_unknown_error(
     assert channel.basic_nack.call_count == 0
 
 
+def test_process_batch_settles_each_message_before_the_next_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crash mid-batch must not redeliver indexed documents, and no message is held during the wait."""
+
+    class RecordingSolrConnection(FakeHTSolrConnection):
+        """Records each request on the channel mock, so requests and acks share one timeline."""
+
+        def index_documents(
+            self, list_documents: list[dict[str, Any]], solr_url_json: str = "/update/json/docs"
+        ) -> requests.Response:
+            channel.index([document["id"] for document in list_documents])
+            return super().index_documents(list_documents, solr_url_json)
+
+    solr_conn = RecordingSolrConnection(
+        500,  # the batch
+        200,  # document 1
+        500,  # document 2
+    )
+    service, channel = _make_service(solr_conn)
+    monkeypatch.setattr(time, "sleep", channel.sleep)
+
+    service.process_batch([{"id": "1"}, {"id": "2"}], [10, 11])
+
+    assert channel.mock_calls == [
+        call.index(["1", "2"]),
+        call.index(["1"]),
+        call.basic_ack(delivery_tag=10),
+        call.index(["2"]),
+        call.basic_nack(delivery_tag=11, requeue=True),
+        call.sleep(1.0),
+    ]
+
+
 # --- Bounded retry and backoff ---------------------------------------------------------------
 
 
@@ -230,7 +264,7 @@ def test_message_that_keeps_getting_a_server_error_is_dead_lettered_after_max_re
     """A poison message cannot be put back forever (ETT-1894)."""
     solr_conn = FakeHTSolrConnection(500)
     service, channel = _make_service(solr_conn)
-    service.max_retries = 2
+    service.retry_policy.max_retries = 2
 
     # The queue hands the same message back each time, with a new delivery tag.
     for delivery_tag in (10, 11, 12):
@@ -239,21 +273,21 @@ def test_message_that_keeps_getting_a_server_error_is_dead_lettered_after_max_re
     assert _retried_tags(channel) == [10, 11]
     assert _dead_lettered_tags(channel) == [12]
     # Its count is cleared once it has left the queue.
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
 
 
 def test_outage_never_uses_up_a_messages_retries() -> None:
     """Good messages must survive any outage: being unreachable is not the message's fault."""
     solr_conn = FakeHTSolrConnection(requests.exceptions.ConnectionError("refused"))
     service, channel = _make_service(solr_conn)
-    service.max_retries = 2
+    service.retry_policy.max_retries = 2
 
     for delivery_tag in range(10, 20):
         service.process_batch([{"id": "1"}], [delivery_tag])
 
     assert len(_retried_tags(channel)) == 10
     assert channel.basic_reject.call_count == 0
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
 
 
 def test_retry_count_is_cleared_when_the_message_is_finally_indexed() -> None:
@@ -265,10 +299,10 @@ def test_retry_count_is_cleared_when_the_message_is_finally_indexed() -> None:
     service, channel = _make_service(solr_conn)
 
     service.process_batch([{"id": "1"}], [10])
-    assert service.retry_attempts == {"1": 1}
+    assert service.retry_policy.attempts == {"1": 1}
     service.process_batch([{"id": "1"}], [11])
 
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
     assert _acked_tags(channel) == [11]
 
 
@@ -433,7 +467,7 @@ def test_bad_credentials_are_logged_as_config_error() -> None:
 def test_counted_retries_log_the_attempt_and_exhaustion_is_the_dead_letter_reason() -> None:
     solr_conn = FakeHTSolrConnection(500)
     service, _ = _make_service(solr_conn)
-    service.max_retries = 1
+    service.retry_policy.max_retries = 1
 
     with capture_logs() as entries:
         for delivery_tag in (10, 11):
@@ -480,14 +514,14 @@ def test_unavailable_answers_keep_messages_on_the_queue_and_never_use_up_retries
     """A proxy or Solr saying 'unavailable' during an outage must not dead-letter good messages."""
     solr_conn = FakeHTSolrConnection(status_code)
     service, channel = _make_service(solr_conn)
-    service.max_retries = 2
+    service.retry_policy.max_retries = 2
 
     for delivery_tag in range(10, 20):
         service.process_batch([{"id": "1"}], [delivery_tag])
 
     assert len(_retried_tags(channel)) == 10
     assert channel.basic_reject.call_count == 0
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
     # One request per batch: posting each document alone would get the same answer
     assert solr_conn.call_count == 10
 
@@ -513,7 +547,7 @@ def test_retries_are_keyed_by_the_document_id_not_by_the_whole_document() -> Non
 
     service.process_batch([document], [10])
 
-    assert service.retry_attempts == {"mdp.39015078560292": 1}
+    assert service.retry_policy.attempts == {"mdp.39015078560292": 1}
 
 
 def test_a_message_without_an_id_is_dead_lettered_once_and_never_retried() -> None:
@@ -526,7 +560,7 @@ def test_a_message_without_an_id_is_dead_lettered_once_and_never_retried() -> No
     assert result is False
     assert _dead_lettered_tags(channel) == [10]
     assert channel.basic_nack.call_count == 0
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
 
 
 def test_retry_log_shows_the_document_id_as_ht_id() -> None:
@@ -570,7 +604,7 @@ def test_a_timeout_is_logged_with_the_batch_ids_and_the_messages_stay_on_the_que
     # A temporary failure: nothing is dead-lettered, nothing uses up a retry
     assert _retried_tags(channel) == [10, 11, 12]
     assert channel.basic_reject.call_count == 0
-    assert service.retry_attempts == {}
+    assert service.retry_policy.attempts == {}
     assert solr_conn.call_count == 1
 
 

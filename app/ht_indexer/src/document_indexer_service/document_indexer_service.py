@@ -7,6 +7,7 @@ import requests
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_multiple_consumer import QueueMultipleConsumer
 from ht_queue_service.queue_settings import QueueSettings
+from ht_queue_service.retry_policy import RetryPolicy
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.ht_utils import get_error_message_by_document, get_queue_message_id
@@ -47,9 +48,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         self.solr_conn = solr_conn
 
         # How many times a message may be put back after Solr answered its own request with a 5xx
-        self.max_retries = queue_settings.max_retries
-        # Failed attempts per message, kept in memory only: it starts again from zero on restart.
-        self.retry_attempts: dict[str, int] = {}
+        self.retry_policy = RetryPolicy(queue_settings.max_retries)
         # Messages put back during the current batch, and consecutive batches that put some back
         self.retried_in_batch = 0
         self.consecutive_retry_batches = 0
@@ -65,12 +64,10 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
 
     def _exceeded_max_retries(self, message: dict[str, Any]) -> bool:
         """Record one more failed attempt for the message; True once it has used up its retries."""
-        key = self._message_key(message)
-        self.retry_attempts[key] = self.retry_attempts.get(key, 0) + 1
-        return self.retry_attempts[key] > self.max_retries
+        return self.retry_policy.record_failure(self._message_key(message))
 
     def _ack(self, message: dict[str, Any], delivery_tag: int, channel: Channel) -> None:
-        self.retry_attempts.pop(self._message_key(message), None)
+        self.retry_policy.clear(self._message_key(message))
         self.positive_acknowledge(channel, delivery_tag)
 
     def _backoff(self) -> None:
@@ -81,7 +78,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
             self.consecutive_retry_batches = 0
             return
         self.consecutive_retry_batches += 1
-        delay = self.backoff_delay(self.consecutive_retry_batches)
+        delay = self.retry_policy.backoff_delay(self.consecutive_retry_batches)
         self.logger.info(
             "indexing_backoff",
             messages_put_back=self.retried_in_batch,
@@ -128,7 +125,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         )
 
     def _attempt_label(self, message: dict[str, Any]) -> str:
-        return f"{self.retry_attempts[self._message_key(message)]}/{self.max_retries}"
+        return self.retry_policy.attempt_label(self._message_key(message))
 
     def _retry(
         self,
@@ -162,7 +159,7 @@ class DocumentIndexerQueueService(QueueMultipleConsumer):
         """Send a message that can never be indexed to the Dead Letter Queue.
         :param reason: bad_document, or retries_exhausted if it kept failing with a 5xx
         """
-        self.retry_attempts.pop(self._message_key(message), None)
+        self.retry_policy.clear(self._message_key(message))
         error_info = get_error_message_by_document("DocumentIndexerService", error, message)
         self.logger.error(
             "message_dead_lettered",
