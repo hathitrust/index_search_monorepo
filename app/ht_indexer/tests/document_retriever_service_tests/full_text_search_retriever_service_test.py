@@ -40,7 +40,7 @@ from ht_utils.ht_errors import HTError
 from ht_utils.ht_logger import get_ht_logger
 from ht_utils.ht_solr import HTSolrConnection
 from ht_utils.query_maker import make_solr_term_query
-from ht_utils.testing import assert_log_entry, capture_logs
+from ht_utils.testing import assert_log_entry, capture_logs, find_log_entry
 
 logger = get_ht_logger(name=__name__)
 
@@ -173,11 +173,19 @@ class TestFullTextRetrieverService:
         """Use case: Generate the metadata of the item to be indexed"""
         list_documents = ["mdp.39015078560292"]
 
-        metadata, item_id = FullTextSearchRetrieverQueueService.generate_metadata(get_item_metadata)
+        with capture_logs() as entries:
+            metadata, item_id = FullTextSearchRetrieverQueueService.generate_metadata(
+                get_item_metadata
+            )
 
         assert metadata.get("ht_id") == list_documents[0]
         assert metadata.get("countryOfPubStr") == ["India"]
         assert item_id == list_documents[0]
+        assert_log_entry(
+            entries,
+            event=FullTextSearchRetrieverQueueService.GENERATE_METADATA_INFO_EVENT,
+            ht_id=list_documents[0],
+        )
 
     @pytest.mark.parametrize("by_field", ["item", "ht_id"])
     def test_generate_chunk_metadata_non_record_field_returns_only_requested_items(
@@ -297,8 +305,17 @@ class TestFullTextRetrieverService:
 
         list_documents = ["nyp.33433082002258", "not_exist_document"]
 
-        # Service to push a message
-        get_document_retriever_service.full_text_search_retriever_service(list_documents, "item")
+        with capture_logs() as entries:
+            # Service to push a message
+            get_document_retriever_service.full_text_search_retriever_service(
+                list_documents, "item"
+            )
+
+        entry = find_log_entry(
+            entries, event=FullTextSearchRetrieverQueueService.CHUNK_METADATA_INFO_EVENT
+        )
+        assert 1 == entry["total_items"]
+        assert isinstance(entry["total_time"], float)
 
         # Service to consume the message
         ht_ids = drain_ht_ids(consumer_instance)
@@ -564,9 +581,10 @@ class TestMain:
 
         _, entries, _ = run_main(["--list_documents", MAIN_HT_ID], counts)
 
+        assert_log_entry(entries, event="main", total_items=1)
         assert_log_entry(
             entries,
-            event="Process=retrieving: run summary",
+            event="main_summary",
             published=2,
             failed=1,
             not_found=3,
@@ -581,9 +599,8 @@ class TestMain:
         exit_code, entries, _ = run_main(["--list_documents", MAIN_HT_ID], error=error)
 
         assert exit_code == 1
-        assert_log_entry(
-            entries, event="Process=retrieving: run summary", published=1, failed=2, not_found=0
-        )
+        assert_log_entry(entries, event="main", total_items=1)
+        assert_log_entry(entries, event="main_summary", published=1, failed=2, not_found=0)
 
     @staticmethod
     def _run_main_against_catalog(
@@ -617,9 +634,10 @@ class TestMain:
         exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
 
         assert exit_code == 1
+        assert_log_entry(entries, event="main", total_items=1)
         assert_log_entry(
             entries,
-            event="Process=retrieving: run summary",
+            event="main_summary",
             published=0,
             failed=1,
             failed_transient=1,
@@ -639,9 +657,10 @@ class TestMain:
             exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
 
         assert exit_code == 1
+        assert_log_entry(entries, event="main", total_items=1)
         assert_log_entry(
             entries,
-            event="Process=retrieving: run summary",
+            event="main_summary",
             published=0,
             failed=1,
             not_found=0,
@@ -759,6 +778,23 @@ class TestPublishingDocuments:
         counts = TestPublishingDocuments._publish_one_metadata_failure()
 
         assert counts == PublishCounts(failed=1, failed_by_kind={FailureKind.PERMANENT: 1})
+
+    def test_publishing_documents_publish_failure_logs_events(self) -> None:
+        with capture_logs() as entries:
+            TestPublishingDocuments._publish_one_failed_and_one_succeeded()
+
+        assert_log_entry(
+            entries,
+            event=FullTextSearchRetrieverQueueService.PUBLISHING_DOCUMENT_INFO_EVENT,
+            log_level="info",
+            ht_id="mdp.fail",
+        )
+        assert_log_entry(
+            entries,
+            event=FullTextSearchRetrieverQueueService.PUBLISHING_DOCUMENT_INFO_EVENT,
+            log_level="info",
+            ht_id="mdp.ok",
+        )
 
     def test_publishing_documents_publish_failure_logs_error_with_ht_id(self) -> None:
         with capture_logs() as entries:
@@ -1228,3 +1264,31 @@ class TestRetrieverSolrTimeout:
         assert counts == retriever_service_module.PublishCounts(
             published=2, failed=2, failed_by_kind={FailureKind.TRANSIENT: 2}
         )
+
+
+class TestRetrieverServiceThreads:
+    def test_run_retriever_service_threads_logs_nothing_to_process(self) -> None:
+        service = MagicMock()
+
+        with capture_logs() as entries:
+            counts = retriever_service_module.run_retriever_service_threads([], "item", service, 2)
+
+        assert_log_entry(
+            entries, event=FullTextSearchRetrieverQueueService.NOTHING_TO_PROCESS_INFO_EVENT
+        )
+        assert counts == retriever_service_module.PublishCounts()
+
+    def test_run_retriever_service_threads_logs_done_event(self) -> None:
+        service = MagicMock()
+        service.full_text_search_retriever_service.side_effect = [
+            retriever_service_module.PublishCounts(published=2, failed=0),
+            retriever_service_module.PublishCounts(published=2, failed=0),
+        ]
+
+        with capture_logs() as entries:
+            retriever_service_module.run_retriever_service_threads(
+                ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
+            )
+
+        entry = find_log_entry(entries, event="run_retriever_service_threads_done")
+        assert isinstance(entry["total_time"], float)
