@@ -11,6 +11,7 @@ from conftest import ConcreteQueueConsumer, QueueTestSettings, close_channel_and
 from ht_queue_service.dead_letter_replay import ReplaySummary, replay_dead_letter_messages
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_producer import (
+    MessageSerializationError,
     MessageTooLargeError,
     PublishConnectionError,
     PublishRefusedError,
@@ -215,6 +216,7 @@ def test_replay_without_a_producer_is_refused_before_reading_any_message() -> No
         pytest.param(PublishUnroutableError("returned"), id="unroutable"),
         pytest.param(PublishConnectionError("gone"), id="connection-lost"),
         pytest.param(MessageTooLargeError("too big"), id="too-large"),
+        pytest.param(MessageSerializationError("bad json"), id="serialization"),
     ],
 )
 def test_failed_publish_leaves_the_message_in_the_dead_letter_queue_and_stops(

@@ -13,6 +13,7 @@ from conftest import QueueTestSettings
 from ht_queue_service.queue_connection import QueueConnection
 from ht_queue_service.queue_manager import QueueManager
 from ht_queue_service.queue_producer import (
+    MessageSerializationError,
     MessageTooLargeError,
     PublishConnectionError,
     PublishError,
@@ -142,8 +143,10 @@ def test_publish_messages_serialization_failure_logs_ht_id_as_a_field(
 ) -> None:
     producer = make_producer()
 
-    with capture_logs() as entries, pytest.raises(TypeError):
+    with capture_logs() as entries, pytest.raises(MessageSerializationError) as exc_info:
         producer.publish_messages({"id": "mdp.1", "not_json": object()})
+
+    assert isinstance(exc_info.value.__cause__, TypeError)
 
     assert_log_entry(entries, event="Failed to serialize message", log_level="error", ht_id="mdp.1")
 

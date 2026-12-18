@@ -8,7 +8,12 @@ from pika.adapters.thread_safe_connection import Channel
 from pika.exceptions import AMQPError
 
 from ht_queue_service.queue_manager import QueueManager
-from ht_queue_service.queue_producer import MessageTooLargeError, PublishError, QueueProducer
+from ht_queue_service.queue_producer import (
+    MessageSerializationError,
+    MessageTooLargeError,
+    PublishError,
+    QueueProducer,
+)
 
 logger = get_ht_logger(name=__name__)
 
@@ -54,7 +59,7 @@ def replay_dead_letter_messages(
     :param dry_run: Only report which messages would be replayed; leave the dead-letter queue as is
     :raises pika.exceptions.ChannelClosedByBroker: If the dead-letter queue does not exist
     :raises ValueError: If there is no producer and this is not a dry run
-    :raises PublishError, MessageTooLargeError: If publishing a message fails (it is left in place)
+    :raises PublishError, MessageTooLargeError, MessageSerializationError: If publishing a message fails (it is left in place)
     """
     if producer is None and not dry_run:
         raise ValueError("A producer is required unless this is a dry run")
@@ -105,7 +110,7 @@ def replay_dead_letter_messages(
         assert producer is not None  # checked on entry; narrows the type for mypy
         try:
             producer.publish_messages(message)
-        except (PublishError, MessageTooLargeError, AMQPError) as error:
+        except (PublishError, MessageTooLargeError, MessageSerializationError, AMQPError) as error:
             # Leave this message in the dead-letter queue and stop. Log first, and do not let a
             # failing nack (e.g. the channel closed) hide the original error.
             logger.error("dlq_replay_failed", ht_id=ht_id, replayed=replayed, error=str(error))

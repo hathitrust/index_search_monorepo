@@ -9,6 +9,7 @@ for logging and the run summary; ETT-2051 will use it to decide ack, retry or de
 from document_indexer_service import failure_classifier as indexer_classifier
 from document_indexer_service.failure_classifier import FailureKind
 from ht_queue_service.queue_producer import (
+    MessageSerializationError,
     MessageTooLargeError,
     PublishConnectionError,
     PublishRefusedError,
@@ -31,7 +32,6 @@ _LOGIN_REFUSED_ERRORS = (
 
 __all__ = [
     "FailureKind",
-    "MessageSerializationError",
     "QueueSetupError",
     "classify_failure",
     "failure_log_fields",
@@ -43,11 +43,6 @@ __all__ = [
 class QueueSetupError(Exception):
     """The queue producer could not be built for a reason other than a lost connection
     (e.g. a missing or invalid queue setting)."""
-
-
-class MessageSerializationError(Exception):
-    """A message could not be serialized to JSON. The producer raises a plain TypeError or
-    ValueError, which would be indistinguishable from other errors, so the retriever wraps it."""
 
 
 # Producer errors the indexer's classifier does not know about: (kind, failure_type label).
@@ -116,8 +111,7 @@ def failure_type(exc: Exception) -> str:
 
     The indexer's labels (http_<status>, timeout, connection, amqp, serialization, unknown)
     plus publish_connection, publish_refused, publish_unroutable, message_too_large and
-    queue_setup. serialization also covers the producer's JSON errors (see
-    MessageSerializationError).
+    queue_setup. serialization also covers the producer's MessageSerializationError.
     """
     producer_failure = _producer_failure(exc)
     if producer_failure is not None:

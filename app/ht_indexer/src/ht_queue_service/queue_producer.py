@@ -24,6 +24,10 @@ CLOSED_POLL_INTERVAL = 0.5  # seconds; detects a closed channel within 1 s.
 PublishOutcome = Literal["ack", "nack", "returned"]
 
 
+class MessageSerializationError(HTError):
+    """The message cannot be serialized to JSON; it is not published. The original error is the cause."""
+
+
 class MessageTooLargeError(HTError):
     """The serialized message is larger than QueueSettings.max_message_size; it is not published."""
 
@@ -156,8 +160,9 @@ class QueueProducer:
     Notes:
         - Publishing is not retried. It raises `PublishRefusedError` (nack),
           `PublishUnroutableError` (returned) or `PublishConnectionError` (connection lost
-          or outcome unknown). Oversized messages raise `MessageTooLargeError` before any
-          publish attempt.
+          or outcome unknown). Messages that cannot be serialized raise
+          `MessageSerializationError` and oversized messages raise `MessageTooLargeError`,
+          both before any publish attempt.
     """
 
     def __init__(self, queue_settings: QueueSettings, queue_connection: QueueConnection) -> None:
@@ -237,7 +242,7 @@ class QueueProducer:
 
         Behaviour:
          - Serializes the message to JSON before any channel work. A serialization error is
-           raised without a retry.
+           raised as `MessageSerializationError` without a retry.
          - If the serialized message is larger than `queue_manager.max_message_size`, raises
            `MessageTooLargeError` before contacting the broker.
          - Publishes with `mandatory=True` on a channel with publisher confirms, and returns
@@ -245,7 +250,8 @@ class QueueProducer:
         :param queue_message: The message to be published should be a dictionary.
         :return: None
 
-        :raises TypeError, ValueError: when the message cannot be serialized to JSON.
+        :raises MessageSerializationError: when the message cannot be serialized to JSON (the cause is the
+            original TypeError or ValueError).
         :raises MessageTooLargeError: when the serialized body exceeds `max_message_size`.
         :raises PublishRefusedError: when the broker nacks the message.
         :raises PublishUnroutableError: when the broker returns the message (no binding).
@@ -265,7 +271,9 @@ class QueueProducer:
                 error=str(json_err),
                 exc_info=True,
             )
-            raise
+            raise MessageSerializationError(
+                f"Message ht_id={ht_id} cannot be serialized to JSON: {json_err}"
+            ) from json_err
 
         size = len(body)
         limit = self.queue_manager.max_message_size
