@@ -160,6 +160,18 @@ class ChunkMetadata:
     failed: dict[str, Exception] = field(default_factory=dict)  # ht_id -> error
 
 
+class DocumentRetrieverEvent:
+    """Constants for logger.info and logger.error events"""
+
+    CHUNK_METADATA_INFO_EVENT: Final[str] = "chunk_metadata"
+    GENERATE_METADATA_INFO_EVENT: Final[str] = "generate_metadata"
+    MAIN_INFO_EVENT: Final[str] = "main"
+    MAIN_SUMMARY_INFO_EVENT: Final[str] = "main_summary"
+    NOTHING_TO_PROCESS_INFO_EVENT: Final[str] = "nothing_to_process"
+    PUBLISHING_DOCUMENT_INFO_EVENT: Final[str] = "publishing_document"
+    THREADS_DONE_INFO_EVENT: Final[str] = "threads_done"
+
+
 # TODO consider renaming? DocumentRetrieverQueueService? CatalogRetrieverQueueService?
 class FullTextSearchRetrieverQueueService:
     """
@@ -171,14 +183,6 @@ class FullTextSearchRetrieverQueueService:
     By default, the query is None, then an error will be raised if the query is not provided
     All the entries are published in a queue
     """
-
-    # Constants for logger.info events
-    GENERATE_METADATA_INFO_EVENT: Final[str] = "generate_metadata"
-    PUBLISHING_DOCUMENT_INFO_EVENT: Final[str] = "publishing_document"
-    CHUNK_METADATA_INFO_EVENT: Final[str] = "chunk_metadata"
-    NOTHING_TO_PROCESS_INFO_EVENT: Final[str] = "nothing_to_process"
-    # FIXME: putting constants for `main` here means they can get turned into mocks in
-    # the `main` tests. Not sure how best to scope them.
 
     def __init__(
         self,
@@ -217,7 +221,7 @@ class FullTextSearchRetrieverQueueService:
         item_id = record.ht_id
         # TODO: setting this as a @classmethod would let us use `cls` instead of spelling
         # out the class name.
-        logger.info(FullTextSearchRetrieverQueueService.GENERATE_METADATA_INFO_EVENT, ht_id=item_id)
+        logger.info(DocumentRetrieverEvent.GENERATE_METADATA_INFO_EVENT, ht_id=item_id)
 
         item_metadata = record.metadata
         item_metadata["ht_id"] = item_id
@@ -239,9 +243,7 @@ class FullTextSearchRetrieverQueueService:
 
         for index, record in enumerate(result):
             item_metadata, item_id = FullTextSearchRetrieverQueueService.generate_metadata(record)
-            logger.info(
-                FullTextSearchRetrieverQueueService.PUBLISHING_DOCUMENT_INFO_EVENT, ht_id=item_id
-            )
+            logger.info(DocumentRetrieverEvent.PUBLISHING_DOCUMENT_INFO_EVENT, ht_id=item_id)
 
             try:
                 if queue_producer_conn is None:
@@ -448,7 +450,7 @@ class FullTextSearchRetrieverQueueService:
                     counts += PublishCounts(not_found=len(not_found))
 
                 logger.info(
-                    self.CHUNK_METADATA_INFO_EVENT,
+                    DocumentRetrieverEvent.CHUNK_METADATA_INFO_EVENT,
                     total_items=len(chunk_metadata.items),
                     total_time=(time.time() - start_time),
                 )
@@ -498,7 +500,7 @@ def run_retriever_service_threads(
     total_documents = len(list_documents)
 
     if total_documents <= 0:
-        logger.info(FullTextSearchRetrieverQueueService.NOTHING_TO_PROCESS_INFO_EVENT)
+        logger.info(DocumentRetrieverEvent.NOTHING_TO_PROCESS_INFO_EVENT)
         return PublishCounts()
 
     batch_size = round(total_documents / max_workers + 0.5)
@@ -543,7 +545,9 @@ def run_retriever_service_threads(
                 )
                 counts += PublishCounts.failures(e, len(batch))
 
-    logger.info("run_retriever_service_threads_done", total_time=(time.time() - start_time))
+    logger.info(
+        DocumentRetrieverEvent.THREADS_DONE_INFO_EVENT, total_time=(time.time() - start_time)
+    )
     return counts
 
 
@@ -566,7 +570,7 @@ def main() -> None:
 
     by_field = init_args_obj.query_field
 
-    logger.info("main", total_items=len(list_documents))
+    logger.info(DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=len(list_documents))
 
     if init_args_obj.parallelize:
         counts = run_retriever_service_threads(
@@ -588,7 +592,7 @@ def main() -> None:
             counts = e.counts + e.failed_counts()
 
     logger.info(
-        "main_summary",
+        DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
         published=counts.published,
         failed=counts.failed,
         not_found=counts.not_found,

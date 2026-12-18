@@ -24,6 +24,7 @@ from document_retriever_service.failure_classifier import FailureKind, classify_
 from document_retriever_service.full_text_search_retriever_service import (
     UNPUBLISHED_EVENT,
     ChunkMetadata,
+    DocumentRetrieverEvent,
     FullTextSearchRetrieverQueueService,
     PublishCounts,
 )
@@ -183,7 +184,7 @@ class TestFullTextRetrieverService:
         assert item_id == list_documents[0]
         assert_log_entry(
             entries,
-            event=FullTextSearchRetrieverQueueService.GENERATE_METADATA_INFO_EVENT,
+            event=DocumentRetrieverEvent.GENERATE_METADATA_INFO_EVENT,
             ht_id=list_documents[0],
         )
 
@@ -311,9 +312,7 @@ class TestFullTextRetrieverService:
                 list_documents, "item"
             )
 
-        entry = find_log_entry(
-            entries, event=FullTextSearchRetrieverQueueService.CHUNK_METADATA_INFO_EVENT
-        )
+        entry = find_log_entry(entries, event=DocumentRetrieverEvent.CHUNK_METADATA_INFO_EVENT)
         assert 1 == entry["total_items"]
         assert isinstance(entry["total_time"], float)
 
@@ -581,10 +580,10 @@ class TestMain:
 
         _, entries, _ = run_main(["--list_documents", MAIN_HT_ID], counts)
 
-        assert_log_entry(entries, event="main", total_items=1)
+        assert_log_entry(entries, event=DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=1)
         assert_log_entry(
             entries,
-            event="main_summary",
+            event=DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
             published=2,
             failed=1,
             not_found=3,
@@ -599,8 +598,14 @@ class TestMain:
         exit_code, entries, _ = run_main(["--list_documents", MAIN_HT_ID], error=error)
 
         assert exit_code == 1
-        assert_log_entry(entries, event="main", total_items=1)
-        assert_log_entry(entries, event="main_summary", published=1, failed=2, not_found=0)
+        assert_log_entry(entries, event=DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=1)
+        assert_log_entry(
+            entries,
+            event=DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
+            published=1,
+            failed=2,
+            not_found=0,
+        )
 
     @staticmethod
     def _run_main_against_catalog(
@@ -634,10 +639,10 @@ class TestMain:
         exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
 
         assert exit_code == 1
-        assert_log_entry(entries, event="main", total_items=1)
+        assert_log_entry(entries, event=DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=1)
         assert_log_entry(
             entries,
-            event="main_summary",
+            event=DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
             published=0,
             failed=1,
             failed_transient=1,
@@ -657,10 +662,10 @@ class TestMain:
             exit_code, entries = self._run_main_against_catalog(monkeypatch, query_stream)
 
         assert exit_code == 1
-        assert_log_entry(entries, event="main", total_items=1)
+        assert_log_entry(entries, event=DocumentRetrieverEvent.MAIN_INFO_EVENT, total_items=1)
         assert_log_entry(
             entries,
-            event="main_summary",
+            event=DocumentRetrieverEvent.MAIN_SUMMARY_INFO_EVENT,
             published=0,
             failed=1,
             not_found=0,
@@ -785,13 +790,13 @@ class TestPublishingDocuments:
 
         assert_log_entry(
             entries,
-            event=FullTextSearchRetrieverQueueService.PUBLISHING_DOCUMENT_INFO_EVENT,
+            event=DocumentRetrieverEvent.PUBLISHING_DOCUMENT_INFO_EVENT,
             log_level="info",
             ht_id="mdp.fail",
         )
         assert_log_entry(
             entries,
-            event=FullTextSearchRetrieverQueueService.PUBLISHING_DOCUMENT_INFO_EVENT,
+            event=DocumentRetrieverEvent.PUBLISHING_DOCUMENT_INFO_EVENT,
             log_level="info",
             ht_id="mdp.ok",
         )
@@ -1273,9 +1278,7 @@ class TestRetrieverServiceThreads:
         with capture_logs() as entries:
             counts = retriever_service_module.run_retriever_service_threads([], "item", service, 2)
 
-        assert_log_entry(
-            entries, event=FullTextSearchRetrieverQueueService.NOTHING_TO_PROCESS_INFO_EVENT
-        )
+        assert_log_entry(entries, event=DocumentRetrieverEvent.NOTHING_TO_PROCESS_INFO_EVENT)
         assert counts == retriever_service_module.PublishCounts()
 
     def test_run_retriever_service_threads_logs_done_event(self) -> None:
@@ -1290,5 +1293,5 @@ class TestRetrieverServiceThreads:
                 ["mdp.1", "mdp.2", "mdp.3", "mdp.4"], "item", service, 2
             )
 
-        entry = find_log_entry(entries, event="run_retriever_service_threads_done")
+        entry = find_log_entry(entries, event=DocumentRetrieverEvent.THREADS_DONE_INFO_EVENT)
         assert isinstance(entry["total_time"], float)
